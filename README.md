@@ -1,79 +1,57 @@
-# Lucent
+# Lucent 定制版
 
-Floating widget dock that replaces the Windows 10/11 taskbar (x64).
+给 Windows 10 / 11（x64）用的浮动程序坞。把常用应用、音乐控制、日历、系统状态和 AI 额度放在桌面边缘，外观和布局可以自己调。
 
-### [Download the latest Lucent for Windows](https://github.com/Ayoub-Yone/Lucent/releases/latest)
+**[下载 Windows x64 安装包](https://github.com/LY134774/Lucent/releases/download/v2.1.6-ly.1/Lucent_2.1.6-LY.1_x64-setup.exe)** · [版本说明](https://github.com/LY134774/Lucent/releases/tag/v2.1.6-ly.1) · [原项目](https://github.com/Ayoub-Yone/Lucent)
 
-1. On that page, under **Assets**, click `Lucent_<version>_x64-setup.exe`.
-2. Run it. If SmartScreen warns you (the app is not signed), click **More info**, then **Run anyway**.
-3. The bar appears at the bottom of the screen. Press **Ctrl + Alt + Shift + R** at any time to get the Windows taskbar back.
+## 视频演示
 
-[Support the project on Ko-fi](https://ko-fi.com/ayoubyone)
+[![Lucent 视频封面，点击下载观看](docs/lucent-demo-cover.jpg)](https://github.com/LY134774/Lucent/releases/download/v2.1.6-ly.1/Lucent-Demo.mp4)
 
-![The Lucent bar at the bottom of the screen](docs/lucent-dock.png)
+[下载完整演示视频（MP4，约 29 秒）](https://github.com/LY134774/Lucent/releases/download/v2.1.6-ly.1/Lucent-Demo.mp4)。视频展示 Lucent 的基础界面和使用方式，下面是这一版的定制功能。
 
-Pinned and open apps, built-in search, music, calendar, AI usage, system stats, volume and clock in a single bar.
+## 2.1.6-LY.1 有什么
 
-![Widgets: search, music, calendar, AI usage, CPU, volume, clock](docs/lucent-widgets.png)
+| 我想做什么 | 怎么用 |
+| --- | --- |
+| 看到微信等应用的消息提醒 | 打开「应用通知时闪动图标」。应用在 Windows 请求任务栏提醒时，程序坞图标会原地一闪一现，点开应用后停闪。 |
+| 一键收起桌面图标 | 打开「双击隐藏桌面图标」。双击桌面空白处隐藏，再双击恢复。 |
+| 把程序坞停在自己喜欢的位置 | 关闭「程序坞自动吸附」，拖动程序坞空白处或图标间隙。 |
+| 临时调出 Windows 原生任务栏 | 按 **Ctrl + Alt + Shift + R** 显示，再按一次回到原来的隐藏状态。 |
 
-## Supported systems (x64)
+### 这一版同步了官方 2.1.6
 
-- **Windows 11** and **Windows 10**: every feature. Live liquid glass needs Windows 10 version 2004 or later; on older builds the dock keeps a frosted surface.
-- **Windows 8.1**: experimental, not yet tested on a real PC. The dock starts with the frosted surface. It needs the WebView2 runtime (version 109, the last one for Windows 8.1) and the Universal C Runtime update (KB2999226).
+- 托盘图标可以实时更新。点程序坞的 `^`，右键一个图标并选「固定在栏上」，就能把它放在箭头旁边。
+- 修复把独立播放器拖到屏幕上半部分后，播放器可能消失的问题。
+- 改善 Discord、Slack 等应用升级后，程序坞里可能出现重复图标的问题。
 
-## Verify the download
+[查看官方 2.1.6 更新记录](https://github.com/Ayoub-Yone/Lucent/releases/tag/v2.1.6)
 
-Each release's notes give the SHA-256 hash of the installers. To compare:
+## 桌面和小组件
+
+![Lucent 程序坞在桌面底部的显示效果](docs/lucent-dock.png)
+
+![搜索、音乐、日历、AI 额度、系统状态和音量等小组件](docs/lucent-widgets.png)
+
+## 安装和升级
+
+1. 下载 [Windows x64 安装包](https://github.com/LY134774/Lucent/releases/download/v2.1.6-ly.1/Lucent_2.1.6-LY.1_x64-setup.exe)。
+2. 如果 Lucent 已在运行，先从菜单退出，再运行安装包。
+3. 更新后会继续读取 `%APPDATA%\lucent` 中的设置。固定项目、小组件布局和外观会从原设置载入。
+4. 在 Lucent「设置 → 程序坞和任务栏」里，可以管理任务栏显示、图标闪动、桌面双击和自动吸附。
+
+安装包的 SHA-256 校验值见[版本说明](https://github.com/LY134774/Lucent/releases/tag/v2.1.6-ly.1)。
+
+## 从源码编译
+
+需要 Windows 10 / 11（x64）、Node.js 20+、Rust MSVC 工具链和 WebView2。
 
 ```powershell
-Get-FileHash .\Lucent_*_x64-setup.exe -Algorithm SHA256
-```
-
-## Good to know
-
-- **Ctrl + Alt + Shift + R** restores the Windows taskbar at any time (also: right-click the dock › "Restore and quit").
-- **Hide the dock automatically** (Settings › Dock): the bar hides when the cursor moves away and comes back at the bottom edge of any screen.
-- Automatic updates: the app checks GitHub Releases for new versions (no other data is sent).
-- No telemetry. Your data stays in `%APPDATA%\lucent`.
-- **Coming from WinGloss or WinGlass** (the former names): installing Lucent removes the old app, and the first start copies your settings, layout, pinned apps and images from `%APPDATA%\wingloss` (or `%APPDATA%\winglass`). The old folder stays as a backup.
-- **Windows key**: opens the Lucent menu, and a second press closes it. Shortcuts like Win+E, Win+D or Win+Shift+S still work. If the dock stops answering, Ctrl+Alt+Shift+R restores the Windows taskbar.
-- **Start button**: right-click it to use your own image or GIF, as a square icon or a wide banner.
-- The app's interface is in English, French and 12 other languages, Arabic and Persian right to left (Settings › General).
-
-## Build from source
-
-Requirements: Windows 10/11 x64, Node 20+, Rust stable (MSVC), WebView2.
-
-```bash
 npm ci
-npm run build                       # TypeScript check + bundle
-cd src-tauri && cargo test --lib    # backend tests
-cd .. && npm run tauri build        # NSIS + MSI installers in <target>/release/bundle/
-npm run tauri dev                   # run in development
+npm run build
+cargo build --release --locked --manifest-path src-tauri/Cargo.toml
 ```
 
-Standard release profile (`opt-level = "z"`, thin LTO, stripped symbols), no packer and no unusual linker options. The executable embeds a Windows manifest: `asInvoker` (never admin rights) and the supported Windows versions.
+## 开源许可
 
-Stack: Tauri v2 (Rust, `windows` crate), React 19, TypeScript, Tailwind CSS v4, WebGL2.
-
-## Antivirus transparency
-
-An unsigned NSIS installer is sometimes flagged by one or two antivirus heuristics (false positive). These are the sensitive system APIs Lucent uses, and why:
-
-| API | Why | When |
-|---|---|---|
-| DXGI desktop duplication + `WDA_EXCLUDEFROMCAPTURE` | The liquid glass shows what is behind the dock. Frames stay in memory, never saved or sent. | Liquid glass theme or Settings open, Windows 10 2004+ |
-| `SetWinEventHook` (out of process) | Know which window comes to the foreground, to hide the dock in front of a fullscreen game. | Always |
-| `SetWindowsHookEx(WH_MOUSE_LL)`, read-only | Spot a click on a window's Minimize button for the window animation. | Only when window animations are on |
-| `SendInput` | Ctrl+V to paste a clipboard item back, media keys, Windows key. | On a user click |
-| `AddClipboardFormatListener` | Clipboard history. Copies from password managers are ignored. | Only with the Clipboard widget |
-| Registry `NotifyIconSettings` / `TrayNotify\IconStreams` | List the hidden notification-area icons. | When the ^ chevron opens |
-| SetupAPI, `DeviceIoControl` (disk number), `CM_Request_Device_EjectW` | List USB sticks and drives, "Safely remove hardware". Nothing is forced: a drive in use is refused. | Only with the Eject USB widget |
-
-Lucent never reads or writes another process's memory, injects no code and creates no remote threads. Network: GitHub Releases (updates) and the services you configure (Open-Meteo weather by default). No telemetry.
-
-## Code signing policy
-
-Installers are normally built by GitHub Actions from this public repository (`.github/workflows/release.yml`). When an installer is rebuilt outside that workflow, the release notes give the source commit and the SHA-256 hash of each file.
-Automatic updates are signed with a dedicated key. Only the maintainer, Ayoub-Yone, approves published versions.
-Lucent collects no personal data.
+此分支基于 [Ayoub-Yone/Lucent](https://github.com/Ayoub-Yone/Lucent)，采用 [MIT 许可证](LICENSE)。原项目的资源和鸣谢见 [CREDITS.md](CREDITS.md)。定制版问题可提交到[本仓库 Issues](https://github.com/LY134774/Lucent/issues)。

@@ -18,7 +18,7 @@ use windows::Win32::UI::Shell::{
     ABM_GETSTATE, ABM_SETSTATE, ABS_ALWAYSONTOP, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetPropW, IsWindowVisible, RemovePropW, SW_HIDE, SW_SHOWNA, SetPropW, ShowWindow,
+    FindWindowExW, GetPropW, GetShellWindow, IsWindowVisible, RemovePropW, SW_HIDE, SW_SHOWNA, SetPropW, ShowWindow,
 };
 use windows::core::w;
 
@@ -74,6 +74,10 @@ impl TaskbarDisplay {
         }
     }
 
+    fn replaces_native_taskbar(self) -> bool {
+        matches!(self, Self::AutoHide | Self::CompletelyHidden)
+    }
+
     fn after_shortcut(self) -> Self {
         match self {
             Self::Native => Self::Native,
@@ -126,15 +130,33 @@ fn read_persisted() -> Option<u32> {
     serde_json::from_str::<PersistedState>(&text).ok().map(|p| p.original_state)
 }
 
+/// Explorer's own `Shell_TrayWnd`. Lucent's tray host (`tray_host`) and other shells own windows of that class too,
+/// above it: the real one belongs to the desktop's process.
+pub fn primary() -> Option<HWND> {
+    let shell = unsafe { GetShellWindow() };
+    let shell_pid = if shell.is_invalid() { 0 } else { super::apps_enum::window_pid(shell) };
+    let mut after: Option<HWND> = None;
+    // Bounded like the loop below.
+    for _ in 0..16 {
+        let hwnd = unsafe { FindWindowExW(None, after, w!("Shell_TrayWnd"), None) }.ok().filter(|h| !h.is_invalid())?;
+        if shell_pid != 0 && super::apps_enum::window_pid(hwnd) == shell_pid {
+            return Some(hwnd);
+        }
+        after = Some(hwnd);
+    }
+    None
+}
+
+/// Lucent stands in for the taskbar (hidden or auto-hidden) and is not quitting.
+pub fn replaced() -> bool {
+    !QUITTING.load(Ordering::SeqCst) && TaskbarDisplay::current().replaces_native_taskbar()
+}
+
 /// Primary `Shell_TrayWnd` followed by every `Shell_SecondaryTrayWnd`.
 pub fn find_taskbars() -> Vec<HWND> {
     let mut out = Vec::new();
     unsafe {
-        if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), None) {
-            if !primary.is_invalid() {
-                out.push(primary);
-            }
-        }
+        out.extend(primary());
         let mut after: Option<HWND> = None;
         // Bounded loop: no machine has more than a few dozen monitors.
         for _ in 0..64 {
@@ -151,7 +173,7 @@ pub fn find_taskbars() -> Vec<HWND> {
 }
 
 fn appbar_data() -> APPBARDATA {
-    let primary = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.unwrap_or_default();
+    let primary = primary().unwrap_or_default();
     APPBARDATA {
         cbSize: std::mem::size_of::<APPBARDATA>() as u32,
         hWnd: primary,
@@ -455,8 +477,11 @@ mod tests {
         for (preferred, shown) in [(AutoHide, VisibleFromAutoHide), (CompletelyHidden, VisibleFromHidden)] {
             assert_eq!(preferred.after_shortcut(), shown);
             assert_eq!(shown.after_shortcut(), preferred);
+            assert!(preferred.replaces_native_taskbar());
+            assert!(!shown.replaces_native_taskbar(), "the tray host must yield to the native taskbar");
         }
         assert_eq!(Native.after_shortcut(), Native);
+        assert!(!Native.replaces_native_taskbar());
     }
 
     #[test]
