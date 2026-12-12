@@ -1,8 +1,14 @@
-# Lucent 3.1 定制版
+# Lucent 3.1.2 定制版
 
 **给 Windows 桌面加一条可以自己摆放的程序坞。** 固定常用应用、看微信提醒、控制音乐、查日程和 AI 额度，都可以从这一条栏完成。适用于 Windows 10 / 11（x64）。
 
-**[下载 3.1 一键启动 EXE（Windows x64）](https://github.com/LY134774/Lucent/releases/download/v3.1.0-ly.1/Lucent-Obsidian_3.1.0-LY.1_Windows-x64.exe)** · [免安装 ZIP](https://github.com/LY134774/Lucent/releases/download/v3.1.0-ly.1/Lucent-Obsidian_3.1.0-LY.1_Windows-x64.zip) · [更新说明与 SHA-256](https://github.com/LY134774/Lucent/releases/tag/v3.1.0-ly.1) · [3.1 源码](https://github.com/LY134774/Lucent/releases/download/v3.1.0-ly.1/Lucent-Obsidian_3.1.0-LY.1_Source.zip)
+**[下载 3.1.2 一键启动 EXE（Windows x64）](https://github.com/LY134774/Lucent/releases/download/v3.1.2-ly.1/Lucent-Obsidian_3.1.2-LY.1_Windows-x64.exe)** · [免安装 ZIP](https://github.com/LY134774/Lucent/releases/download/v3.1.2-ly.1/Lucent-Obsidian_3.1.2-LY.1_Windows-x64.zip) · [更新说明与 SHA-256](https://github.com/LY134774/Lucent/releases/tag/v3.1.2-ly.1) · [3.1.2 源码](https://github.com/LY134774/Lucent/releases/download/v3.1.2-ly.1/Lucent-Obsidian_3.1.2-LY.1_Source.zip)
+
+## 3.1.2 修复应用启动问题
+
+从程序坞打开应用时，Lucent 会优先使用能明确匹配的桌面快捷方式，保留启动参数和工作目录。找不到匹配项或有多个候选时，沿用原启动方式。
+
+EXE 和免安装 ZIP 现在只单独保存 Lucent 的配置，其他应用继续使用 Windows 原来的用户目录，避免出现书签或设置看起来丢失的情况。若应用仍在后台运行，请保存工作并从应用菜单完整退出，再从程序坞打开。
 
 ## 3.1 新增交互音效
 
@@ -70,18 +76,18 @@ Lucent 可以和原生任务栏一起显示，也可以隐藏原生任务栏。�
 ## 启动和升级
 
 1. 如果旧版正在运行，请先从程序坞菜单选择「还原任务栏并退出」。
-2. 下载并双击 [Windows x64 一键启动 EXE](https://github.com/LY134774/Lucent/releases/download/v3.1.0-ly.1/Lucent-Obsidian_3.1.0-LY.1_Windows-x64.exe)。如果使用 [免安装 ZIP](https://github.com/LY134774/Lucent/releases/download/v3.1.0-ly.1/Lucent-Obsidian_3.1.0-LY.1_Windows-x64.zip)，请完整解压，再双击 `Start-LUCENT-3.1.cmd`。
-3. 两种启动方式共用 GitHub 3.0 定制测试版的配置目录 `%LOCALAPPDATA%\LucentObsidianLYTest`。从 2.1.6 切换到 3.1 时，原有配置独立保留，布局不会自动迁移。
+2. 下载并双击 [Windows x64 一键启动 EXE](https://github.com/LY134774/Lucent/releases/download/v3.1.2-ly.1/Lucent-Obsidian_3.1.2-LY.1_Windows-x64.exe)。如果使用 [免安装 ZIP](https://github.com/LY134774/Lucent/releases/download/v3.1.2-ly.1/Lucent-Obsidian_3.1.2-LY.1_Windows-x64.zip)，请完整解压，再双击 `Start-LUCENT-3.1.cmd`。
+3. 两种启动方式沿用 GitHub 3.0 和 3.1.0 定制版的配置目录 `%LOCALAPPDATA%\LucentObsidianLYTest`。从 2.1.6 切换到 3.1 时，原有配置独立保留，布局不会自动迁移。
 
 ## 版本记录
 
-当前正式版为 **3.1.0-LY.1**。除了新增交互音效，还修复了旧程序退出后启动器仍可能提示正在运行的问题。
+当前正式版为 **3.1.2-LY.1**。本次修复应用启动时可能读错用户配置的问题，保留 3.1 的交互音效。
 
-[3.1 更新说明与文件校验值](https://github.com/LY134774/Lucent/releases/tag/v3.1.0-ly.1) · [3.0 定制测试版](https://github.com/LY134774/Lucent/releases/tag/v3.0.0-ly.1) · [2.1.6 定制版](https://github.com/LY134774/Lucent/releases/tag/v2.1.6-ly.1)
+[3.1.2 更新说明与文件校验值](https://github.com/LY134774/Lucent/releases/tag/v3.1.2-ly.1) · [3.1.0 定制版](https://github.com/LY134774/Lucent/releases/tag/v3.1.0-ly.1) · [3.0 定制测试版](https://github.com/LY134774/Lucent/releases/tag/v3.0.0-ly.1) · [2.1.6 定制版](https://github.com/LY134774/Lucent/releases/tag/v2.1.6-ly.1)
 
 ## 从源码编译
 
-**构建 3.1 请下载 [3.1 专用源码包](https://github.com/LY134774/Lucent/releases/download/v3.1.0-ly.1/Lucent-Obsidian_3.1.0-LY.1_Source.zip)**，解压后按 `BUILD-zh-CN.md` 准备 SND 素材并编译。预编译的 EXE 和 ZIP 已包含全部音效，使用时无需额外下载素材。
+**构建 3.1.2 请下载 [3.1.2 专用源码包](https://github.com/LY134774/Lucent/releases/download/v3.1.2-ly.1/Lucent-Obsidian_3.1.2-LY.1_Source.zip)**，解压后按 `BUILD-zh-CN.md` 准备 SND 素材并编译。预编译的 EXE 和 ZIP 已包含全部音效，使用时无需额外下载素材。
 
 仓库主分支和 GitHub 自动生成的 Source code 快照保留 2.1.6 的代码。
 
