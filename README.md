@@ -1,8 +1,13 @@
-# Lucent 3.1.5 定制版
+# Lucent 3.1.6 定制版
 
 **给 Windows 桌面加一条可以自己摆放的程序坞。** 固定常用应用、看微信提醒、控制音乐、查日程和 AI 额度，都可以从这一条栏完成。适用于 Windows 10 / 11（x64）。
 
-**[下载 3.1.5 一键启动 EXE（Windows x64）](https://github.com/LY134774/Lucent/releases/download/v3.1.5-ly.1/Lucent-Obsidian_3.1.5-LY.1_Windows-x64.exe)** · [免安装 ZIP](https://github.com/LY134774/Lucent/releases/download/v3.1.5-ly.1/Lucent-Obsidian_3.1.5-LY.1_Windows-x64.zip) · [更新说明与 SHA-256](https://github.com/LY134774/Lucent/releases/tag/v3.1.5-ly.1) · [3.1.5 源码](https://github.com/LY134774/Lucent/releases/download/v3.1.5-ly.1/Lucent-Obsidian_3.1.5-LY.1_Source.zip)
+**[下载 3.1.6 一键启动 EXE（Windows x64）](https://github.com/LY134774/Lucent/releases/download/v3.1.6-ly.1/Lucent-Obsidian_3.1.6-LY.1_Windows-x64.exe)** · [免安装 ZIP](https://github.com/LY134774/Lucent/releases/download/v3.1.6-ly.1/Lucent-Obsidian_3.1.6-LY.1_Windows-x64.zip) · [更新说明与 SHA-256](https://github.com/LY134774/Lucent/releases/tag/v3.1.6-ly.1) · [3.1.6 源码](https://github.com/LY134774/Lucent/releases/download/v3.1.6-ly.1/Lucent-Obsidian_3.1.6-LY.1_Source.zip)
+
+## 3.1.6 主题切换和右键菜单修复
+
+- 切换主题后重新计算程序坞位置。第一次打开右键菜单时自动留出足够空间，开始按钮的形状选项支持中文。
+- 可锁定小组件和程序坞尺寸，调整最小化图标透明度。AI 剩余额度为 0% 时，空进度条也会显示红色。
 
 ## 3.1.5 查看剩余额度与手动刷新
 
@@ -82,20 +87,20 @@ Lucent 可以和原生任务栏一起显示，也可以隐藏原生任务栏。�
 ## 启动和升级
 
 1. 如果旧版正在运行，请先从程序坞菜单选择「还原任务栏并退出」。
-2. 下载并双击 [Windows x64 一键启动 EXE](https://github.com/LY134774/Lucent/releases/download/v3.1.5-ly.1/Lucent-Obsidian_3.1.5-LY.1_Windows-x64.exe)。如果使用 [免安装 ZIP](https://github.com/LY134774/Lucent/releases/download/v3.1.5-ly.1/Lucent-Obsidian_3.1.5-LY.1_Windows-x64.zip)，请完整解压，再双击 `Start-LUCENT-3.1.cmd`。
+2. 下载并双击 [Windows x64 一键启动 EXE](https://github.com/LY134774/Lucent/releases/download/v3.1.6-ly.1/Lucent-Obsidian_3.1.6-LY.1_Windows-x64.exe)。如果使用 [免安装 ZIP](https://github.com/LY134774/Lucent/releases/download/v3.1.6-ly.1/Lucent-Obsidian_3.1.6-LY.1_Windows-x64.zip)，请完整解压，再双击 `Start-LUCENT-3.1.cmd`。
 3. 两种启动方式沿用 GitHub 3.0 和 3.1.0 定制版的配置目录 `%LOCALAPPDATA%\LucentObsidianLYTest`。从 2.1.6 切换到 3.1 时，原有配置独立保留，布局不会自动迁移。
 
 ## 版本记录
 
-当前正式版为 **3.1.5-LY.1**。支持手动刷新 AI 额度和恢复提醒，保留 3.1 的交互音效。
+当前正式版为 **3.1.6-LY.1**，基于 Lucent Obsidian 3.0.16。
 
-[3.1.5 更新说明与文件校验值](https://github.com/LY134774/Lucent/releases/tag/v3.1.5-ly.1) · [3.1.2 定制版](https://github.com/LY134774/Lucent/releases/tag/v3.1.2-ly.1) · [3.1.0 定制版](https://github.com/LY134774/Lucent/releases/tag/v3.1.0-ly.1) · [3.0 定制测试版](https://github.com/LY134774/Lucent/releases/tag/v3.0.0-ly.1) · [2.1.6 定制版](https://github.com/LY134774/Lucent/releases/tag/v2.1.6-ly.1)
+[3.1.6 更新说明与文件校验值](https://github.com/LY134774/Lucent/releases/tag/v3.1.6-ly.1) · [3.1.5 定制版](https://github.com/LY134774/Lucent/releases/tag/v3.1.5-ly.1) · [3.1.2 定制版](https://github.com/LY134774/Lucent/releases/tag/v3.1.2-ly.1) · [3.1.0 定制版](https://github.com/LY134774/Lucent/releases/tag/v3.1.0-ly.1) · [3.0 定制测试版](https://github.com/LY134774/Lucent/releases/tag/v3.0.0-ly.1) · [2.1.6 定制版](https://github.com/LY134774/Lucent/releases/tag/v2.1.6-ly.1)
 
 ## 从源码编译
 
-**构建 3.1.5 请下载 [3.1.5 专用源码包](https://github.com/LY134774/Lucent/releases/download/v3.1.5-ly.1/Lucent-Obsidian_3.1.5-LY.1_Source.zip)**，解压后按 `BUILD-zh-CN.md` 准备 SND 素材并编译。预编译的 EXE 和 ZIP 已包含全部音效，使用时无需额外下载素材。
+**构建 3.1.6 请下载 [3.1.6 专用源码包](https://github.com/LY134774/Lucent/releases/download/v3.1.6-ly.1/Lucent-Obsidian_3.1.6-LY.1_Source.zip)**，解压后按 `BUILD-zh-CN.md` 准备 SND 素材并编译。预编译的 EXE 和 ZIP 已包含全部音效，使用时无需额外下载素材。
 
-仓库主分支和 GitHub 自动生成的 Source code 快照保留 2.1.6 的代码。
+[3.1.6 定制源码](https://github.com/LY134774/Lucent/tree/codex/obsidian-3.1.6-ly.1) 与本次发布标签一致。仓库主分支保留 2.1.6 代码。
 
 <details>
 <summary>编译主分支的 2.1.6 版本</summary>
@@ -112,6 +117,6 @@ cargo build --release --locked --manifest-path src-tauri/Cargo.toml
 
 ## 开源许可与致谢
 
-3.1 基于 [Lucent Obsidian 3.0.0](https://github.com/Ayoub-Yone/Lucent-Obsidian/releases/tag/v3.0.0) 定制。音效来源包括 [SND](https://snd.dev/) 和 [UI SFX](https://github.com/romainsimon/uisfx)。代码许可和音效使用条款分别见下载包内的 `LICENSE`、`CREDITS.md` 和 `Sound-Sources.md`。
+3.1.6 基于 [Lucent Obsidian 3.0.16](https://github.com/Ayoub-Yone/Lucent-Obsidian/releases/tag/v3.0.16) 定制。音效来源包括 [SND](https://snd.dev/) 和 [UI SFX](https://github.com/romainsimon/uisfx)。代码许可和音效使用条款分别见下载包内的 `LICENSE`、`CREDITS.md` 和 `Sound-Sources.md`。
 
 主分支基于 [Ayoub-Yone/Lucent](https://github.com/Ayoub-Yone/Lucent)，采用 [MIT 许可证](LICENSE)。原项目资源与鸣谢见 [CREDITS.md](CREDITS.md)。遇到问题可提交到[本仓库 Issues](https://github.com/LY134774/Lucent/issues)。
