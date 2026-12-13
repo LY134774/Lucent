@@ -1,8 +1,14 @@
-# Lucent 3.1.2 定制版
+# Lucent 3.1.5 定制版
 
 **给 Windows 桌面加一条可以自己摆放的程序坞。** 固定常用应用、看微信提醒、控制音乐、查日程和 AI 额度，都可以从这一条栏完成。适用于 Windows 10 / 11（x64）。
 
-**[下载 3.1.2 一键启动 EXE（Windows x64）](https://github.com/LY134774/Lucent/releases/download/v3.1.2-ly.1/Lucent-Obsidian_3.1.2-LY.1_Windows-x64.exe)** · [免安装 ZIP](https://github.com/LY134774/Lucent/releases/download/v3.1.2-ly.1/Lucent-Obsidian_3.1.2-LY.1_Windows-x64.zip) · [更新说明与 SHA-256](https://github.com/LY134774/Lucent/releases/tag/v3.1.2-ly.1) · [3.1.2 源码](https://github.com/LY134774/Lucent/releases/download/v3.1.2-ly.1/Lucent-Obsidian_3.1.2-LY.1_Source.zip)
+**[下载 3.1.5 一键启动 EXE（Windows x64）](https://github.com/LY134774/Lucent/releases/download/v3.1.5-ly.1/Lucent-Obsidian_3.1.5-LY.1_Windows-x64.exe)** · [免安装 ZIP](https://github.com/LY134774/Lucent/releases/download/v3.1.5-ly.1/Lucent-Obsidian_3.1.5-LY.1_Windows-x64.zip) · [更新说明与 SHA-256](https://github.com/LY134774/Lucent/releases/tag/v3.1.5-ly.1) · [3.1.5 源码](https://github.com/LY134774/Lucent/releases/download/v3.1.5-ly.1/Lucent-Obsidian_3.1.5-LY.1_Source.zip)
+
+## 3.1.5 查看剩余额度与手动刷新
+
+- ChatGPT / Codex、Claude、Gemini 和 GLM 的周期额度显示剩余百分比。点击 AI 图标可刷新，未获取到数据时点击卡片重试。详情保留用量预测。
+- 在「设置 → 自动化 → AI 额度恢复提醒」选择产品和提示音。程序检测到新周期且用量下降后才提醒，缺失用量时跳过。
+- 新用户默认使用 Windows 的 Alt+Tab，已有设置不变。改进双击桌面空白处隐藏和恢复图标的识别。
 
 ## 3.1.2 修复应用启动问题
 
@@ -76,18 +82,18 @@ Lucent 可以和原生任务栏一起显示，也可以隐藏原生任务栏。�
 ## 启动和升级
 
 1. 如果旧版正在运行，请先从程序坞菜单选择「还原任务栏并退出」。
-2. 下载并双击 [Windows x64 一键启动 EXE](https://github.com/LY134774/Lucent/releases/download/v3.1.2-ly.1/Lucent-Obsidian_3.1.2-LY.1_Windows-x64.exe)。如果使用 [免安装 ZIP](https://github.com/LY134774/Lucent/releases/download/v3.1.2-ly.1/Lucent-Obsidian_3.1.2-LY.1_Windows-x64.zip)，请完整解压，再双击 `Start-LUCENT-3.1.cmd`。
+2. 下载并双击 [Windows x64 一键启动 EXE](https://github.com/LY134774/Lucent/releases/download/v3.1.5-ly.1/Lucent-Obsidian_3.1.5-LY.1_Windows-x64.exe)。如果使用 [免安装 ZIP](https://github.com/LY134774/Lucent/releases/download/v3.1.5-ly.1/Lucent-Obsidian_3.1.5-LY.1_Windows-x64.zip)，请完整解压，再双击 `Start-LUCENT-3.1.cmd`。
 3. 两种启动方式沿用 GitHub 3.0 和 3.1.0 定制版的配置目录 `%LOCALAPPDATA%\LucentObsidianLYTest`。从 2.1.6 切换到 3.1 时，原有配置独立保留，布局不会自动迁移。
 
 ## 版本记录
 
-当前正式版为 **3.1.2-LY.1**。本次修复应用启动时可能读错用户配置的问题，保留 3.1 的交互音效。
+当前正式版为 **3.1.5-LY.1**。支持手动刷新 AI 额度和恢复提醒，保留 3.1 的交互音效。
 
-[3.1.2 更新说明与文件校验值](https://github.com/LY134774/Lucent/releases/tag/v3.1.2-ly.1) · [3.1.0 定制版](https://github.com/LY134774/Lucent/releases/tag/v3.1.0-ly.1) · [3.0 定制测试版](https://github.com/LY134774/Lucent/releases/tag/v3.0.0-ly.1) · [2.1.6 定制版](https://github.com/LY134774/Lucent/releases/tag/v2.1.6-ly.1)
+[3.1.5 更新说明与文件校验值](https://github.com/LY134774/Lucent/releases/tag/v3.1.5-ly.1) · [3.1.2 定制版](https://github.com/LY134774/Lucent/releases/tag/v3.1.2-ly.1) · [3.1.0 定制版](https://github.com/LY134774/Lucent/releases/tag/v3.1.0-ly.1) · [3.0 定制测试版](https://github.com/LY134774/Lucent/releases/tag/v3.0.0-ly.1) · [2.1.6 定制版](https://github.com/LY134774/Lucent/releases/tag/v2.1.6-ly.1)
 
 ## 从源码编译
 
-**构建 3.1.2 请下载 [3.1.2 专用源码包](https://github.com/LY134774/Lucent/releases/download/v3.1.2-ly.1/Lucent-Obsidian_3.1.2-LY.1_Source.zip)**，解压后按 `BUILD-zh-CN.md` 准备 SND 素材并编译。预编译的 EXE 和 ZIP 已包含全部音效，使用时无需额外下载素材。
+**构建 3.1.5 请下载 [3.1.5 专用源码包](https://github.com/LY134774/Lucent/releases/download/v3.1.5-ly.1/Lucent-Obsidian_3.1.5-LY.1_Source.zip)**，解压后按 `BUILD-zh-CN.md` 准备 SND 素材并编译。预编译的 EXE 和 ZIP 已包含全部音效，使用时无需额外下载素材。
 
 仓库主分支和 GitHub 自动生成的 Source code 快照保留 2.1.6 的代码。
 
