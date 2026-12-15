@@ -1,6 +1,6 @@
-# 构建 Lucent 3.1.6 定制版
+# 构建 Lucent 3.1.7 定制版
 
-基于 [Lucent Obsidian 3.0.16](https://github.com/Ayoub-Yone/Lucent-Obsidian/tree/24cbfb7265d4c540ac221ca65424336d1d512935)。请使用发布附件 Lucent-Obsidian_3.1.6-LY.1_Source.zip。
+基于 [Lucent Obsidian 3.0.17](https://github.com/Ayoub-Yone/Lucent-Obsidian/tree/bc8000d6662a29871ed148fd8f9faee7d16d8db4)。请使用发布附件 Lucent-Obsidian_3.1.7-LY.1_Source.zip。
 
 ## 准备声音
 
