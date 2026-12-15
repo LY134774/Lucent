@@ -1,4 +1,4 @@
-https://github.com/user-attachments/assets/f7841cb0-dfc5-41de-af95-a36e3b5a725c
+https://github.com/user-attachments/assets/76dbdc29-67db-43ed-ad4c-b0972920e1d2
 
 <h1 align="center">Lucent 定制版</h1>
 
