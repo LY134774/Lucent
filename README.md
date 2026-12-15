@@ -1,6 +1,4 @@
-<p align="center">
-  <a href="https://github.com/LY134774/Lucent/releases/download/v3.1.7-ly.1/Lucent-317-Film.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/cover.jpg"><img src="docs/intro.webp" width="100%" alt="Lucent 定制版 · 桌面，留给你。点击观看 72 秒产品短片"></picture></a>
-</p>
+https://github.com/user-attachments/assets/f7841cb0-dfc5-41de-af95-a36e3b5a725c
 
 <h1 align="center">Lucent 定制版</h1>
 
@@ -11,7 +9,7 @@
 </p>
 <p align="center">
   <strong>3.1.7-LY.1</strong>　·　Windows 10 / 11　·　x64<br>
-  <a href="https://github.com/LY134774/Lucent/releases/download/v3.1.7-ly.1/Lucent-317-Film.mp4">▶ 观看短片 · 1 分 12 秒</a> · <a href="https://github.com/LY134774/Lucent/releases/download/v3.1.7-ly.1/Lucent-Obsidian_3.1.7-LY.1_Windows-x64.zip">免安装 ZIP</a> · <a href="https://github.com/LY134774/Lucent/releases">更新记录</a>
+  <a href="https://github.com/LY134774/Lucent/releases/download/v3.1.7-ly.1/Lucent-Obsidian_3.1.7-LY.1_Windows-x64.zip">免安装 ZIP</a> · <a href="https://github.com/LY134774/Lucent/releases">更新记录</a>
 </p>
 
 ## 桌面，留给你。
