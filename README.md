@@ -5,11 +5,11 @@ https://github.com/user-attachments/assets/e4e15390-70cd-4394-aedd-723963e5682f
 <p align="center">把常用应用、音乐和日程放进 Windows 程序坞。<br>开启自动隐藏，鼠标移到底边，它就出现。</p>
 
 <p align="center">
-  <a href="https://github.com/LY134774/Lucent/releases/download/v3.1.7-ly.1/Lucent-Obsidian_3.1.7-LY.1_Windows-x64.exe"><img src="docs/download.svg" width="238" alt="下载 Windows x64 一键启动 EXE"></a>
+  <a href="https://github.com/LY134774/Lucent/releases/download/v3.1.9-ly.1/Lucent-Obsidian_3.1.9-LY.1_Windows-x64.exe"><img src="docs/download.svg" width="238" alt="下载 Windows x64 一键启动 EXE"></a>
 </p>
 <p align="center">
-  <strong>3.1.7-LY.1</strong>　·　Windows 10 / 11　·　x64<br>
-  <a href="https://github.com/LY134774/Lucent/releases/download/v3.1.7-ly.1/Lucent-Obsidian_3.1.7-LY.1_Windows-x64.zip">免安装 ZIP</a> · <a href="https://github.com/LY134774/Lucent/releases">更新记录</a>
+  <strong>3.1.9-LY.1</strong>　·　Windows 10 / 11　·　x64<br>
+  <a href="https://github.com/LY134774/Lucent/releases/download/v3.1.9-ly.1/Lucent-Obsidian_3.1.9-LY.1_Windows-x64.zip">免安装 ZIP</a> · <a href="https://github.com/LY134774/Lucent/releases">更新记录</a>
 </p>
 
 ## 桌面，留给你。
@@ -64,7 +64,7 @@ https://github.com/user-attachments/assets/e4e15390-70cd-4394-aedd-723963e5682f
 ## 启动与升级
 
 1. 正在用旧版？先从程序坞菜单选择「还原任务栏并退出」。
-2. [下载一键启动 EXE](https://github.com/LY134774/Lucent/releases/download/v3.1.7-ly.1/Lucent-Obsidian_3.1.7-LY.1_Windows-x64.exe) 并双击。使用 ZIP 时请完整解压，再双击 `Start-LUCENT-3.1.cmd`。
+2. [下载一键启动 EXE](https://github.com/LY134774/Lucent/releases/download/v3.1.9-ly.1/Lucent-Obsidian_3.1.9-LY.1_Windows-x64.exe) 并双击。使用 ZIP 时请完整解压，再双击 `Start-LUCENT-3.1.9.cmd`。
 3. 把鼠标移到屏幕底边唤出程序坞。想临时恢复 Windows 任务栏，按 **Ctrl + Alt + Shift + R**。
 
 升级前建议备份 `%LOCALAPPDATA%\LucentObsidianLYTest`。两种启动方式共用该目录。从 2.1.6 升级时，旧配置独立保留，布局不会自动迁移。
@@ -72,7 +72,7 @@ https://github.com/user-attachments/assets/e4e15390-70cd-4394-aedd-723963e5682f
 <details>
 <summary><strong>源码、编译与校验</strong></summary>
 
-[查看 3.1.7 源码](https://github.com/LY134774/Lucent/tree/codex/obsidian-3.1.7-ly.1) · [下载源码包](https://github.com/LY134774/Lucent/releases/download/v3.1.7-ly.1/Lucent-Obsidian_3.1.7-LY.1_Source.zip) · [核对 SHA-256](https://github.com/LY134774/Lucent/releases/tag/v3.1.7-ly.1)
+[查看 3.1.9 源码](https://github.com/LY134774/Lucent/tree/codex/obsidian-3.1.9-ly.1) · [下载源码包](https://github.com/LY134774/Lucent/releases/download/v3.1.9-ly.1/Lucent-Obsidian_3.1.9-LY.1_Source.zip) · [核对 SHA-256](https://github.com/LY134774/Lucent/releases/tag/v3.1.9-ly.1)
 
 构建定制版时，请按源码包内的 `BUILD-zh-CN.md` 准备 SND 素材。预编译的 EXE 和免安装 ZIP 已包含全部音效。主分支保留 2.1.6 代码。
 
@@ -80,7 +80,7 @@ https://github.com/user-attachments/assets/e4e15390-70cd-4394-aedd-723963e5682f
 
 ## 开源与致谢
 
-感谢 [Ayoub-Yone](https://github.com/Ayoub-Yone) 开发 [Lucent](https://github.com/Ayoub-Yone/Lucent) 和 [Lucent Obsidian](https://github.com/Ayoub-Yone/Lucent-Obsidian)。本定制版基于 [Obsidian 3.0.17](https://github.com/Ayoub-Yone/Lucent-Obsidian/releases/tag/v3.0.17)。片中界面根据定制版重绘，使用示例数据。短片配乐《Orbit》和操作音效为独立创作。
+感谢 [Ayoub-Yone](https://github.com/Ayoub-Yone) 开发 [Lucent](https://github.com/Ayoub-Yone/Lucent) 和 [Lucent Obsidian](https://github.com/Ayoub-Yone/Lucent-Obsidian)。本版已合入上游至 [Obsidian 3.0.30](https://github.com/Ayoub-Yone/Lucent-Obsidian/releases/tag/v3.0.30)。片中界面根据定制版重绘，使用示例数据。短片配乐《Orbit》和操作音效为独立创作。
 
 软件自身的音效包括原创主题、[SND](https://snd.dev/) 和 [UI SFX](https://github.com/romainsimon/uisfx)。请参阅发行包中的 `LICENSE`、`CREDITS.md` 和 `Sound-Sources.md`。
 
