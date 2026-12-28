@@ -49,6 +49,8 @@ pub const CATEGORIES: [&str; 9] = ["Apps", "AI", "Media", "Productivity", "Reven
 /// Generated from src/widgets/WidgetRegistry.ts (the parity test below re-reads it).
 pub const CATALOG: &[Def] = &[
     Def { id: "apps", name: "Pinned & Running Apps", desc: "Taskbar pins and open windows with focus dots", category: "Apps", sizes: &["auto"], keywords: "taskbar windows launcher pinned" },
+    Def { id: "ai-chat", name: "AI Chat", desc: "Talk to Claude or Antigravity with your own sign-in, and switch AI mid-conversation", category: "AI", sizes: &["1x1", "2x1"], keywords: "chat conversation assistant ask question claude antigravity gemini discuter ia" },
+    Def { id: "ai-usage", name: "AI Usage", desc: "Claude and ChatGPT limits in one tile", category: "AI", sizes: &["1x1", "2x1", "3x1"], keywords: "anthropic openai codex limits usage quota" },
     Def { id: "claude", name: "Claude", desc: "Session, weekly and Opus usage limits", category: "AI", sizes: &["1x1", "2x1", "3x1"], keywords: "anthropic limits usage opus" },
     Def { id: "chatgpt", name: "ChatGPT", desc: "5-hour and weekly Codex/ChatGPT limits", category: "AI", sizes: &["1x1", "2x1", "3x1"], keywords: "openai codex gpt usage" },
     Def { id: "gemini", name: "Gemini", desc: "Pro and Flash quota with reset timers", category: "AI", sizes: &["1x1", "2x1", "3x1"], keywords: "google quota flash pro" },
@@ -56,6 +58,7 @@ pub const CATALOG: &[Def] = &[
     Def { id: "grok", name: "Grok", desc: "xAI prepaid credits against your budget", category: "AI", sizes: &["1x1", "2x1", "3x1"], keywords: "xai credits" },
     Def { id: "deepseek", name: "DeepSeek", desc: "API balance against your budget", category: "AI", sizes: &["1x1", "2x1", "3x1"], keywords: "balance credits" },
     Def { id: "glm", name: "GLM", desc: "Z.ai coding plan 5-hour & MCP quota", category: "AI", sizes: &["1x1", "2x1", "3x1"], keywords: "zhipu z.ai quota" },
+    Def { id: "minimax", name: "MiniMax", desc: "MiniMax M Plan 5-hour & weekly quota", category: "AI", sizes: &["1x1", "2x1", "3x1"], keywords: "minimax m plan token plan quota 5-hour weekly subscription coding" },
     Def { id: "media-frame", name: "Image Frame", desc: "Your GIF, WebP or picture in a glass frame, like an AIO cooler screen", category: "Media", sizes: &["auto"], keywords: "gif image photo webp aio cadre picture loop" },
     Def { id: "media", name: "Now Playing", desc: "Album art and playback controls for any app", category: "Media", sizes: &["1x1", "2x1", "3x1"], keywords: "music spotify smtc player" },
     Def { id: "screen-time", name: "Screen Time", desc: "Foreground time today with hourly bars", category: "Productivity", sizes: &["1x1", "2x1", "3x1"], keywords: "usage focus apps domains" },
@@ -109,6 +112,7 @@ pub const CATALOG: &[Def] = &[
     Def { id: "stopwatch", name: "Stopwatch", desc: "Start, pause and reset", category: "Utilities", sizes: &["1x1", "2x1"], keywords: "timer lap" },
     Def { id: "desktops", name: "Virtual Desktops", desc: "Task View desktops: click a dot to switch, wheel to move, add one", category: "System", sizes: &["1x1", "2x1", "3x1"], keywords: "bureaux virtuels task view workspaces espaces desktop" },
     Def { id: "folder", name: "App Folder", desc: "Group apps in one tile, with your own picture or GIF", category: "Productivity", sizes: &["auto"], keywords: "dossier folder apps group gif image" },
+    Def { id: "trends", name: "Trending", desc: "What people search for right now in your country (Google Trends), one click to read about it", category: "Utilities", sizes: &["1x1", "2x1", "3x1"], keywords: "tendances trends trending google news actu actualité buzz viral" },
     Def { id: "links", name: "Lucent links", desc: "The Lucent Discord server and GitHub page, one click away", category: "Utilities", sizes: &["1x1", "2x1"], keywords: "discord github website site lien links lucent support community communauté" },
     Def { id: "desk-widgets", name: "Desktop widgets", desc: "Large weather, calendar, clock and photo cards on your desktop, under every app", category: "Utilities", sizes: &["1x1", "2x1"], keywords: "desktop bureau widgets cartes cards météo calendrier photo" },
     Def { id: "shelf", name: "File Shelf", desc: "Drop files on it to keep them at hand, copy them out to paste anywhere", category: "Productivity", sizes: &["1x1", "2x1"], keywords: "étagère drop glisser files fichiers yoink dropover" },
@@ -179,6 +183,9 @@ pub struct Picker {
     seq: u32,
     /// The title: a press there drags the modal.
     grip: [f32; 4],
+    /// Everything drawn this frame that answers the pointer: a press outside all of them drags the window, like
+    /// Settings. Filled by `draw` every frame.
+    hot: Vec<[f32; 4]>,
     /// One widget per card shown so far, for its live preview.
     previews: HashMap<&'static str, Box<dyn DockWidget>>,
     /// The cards in view at the last frame: their previews' feeds run while the picker is open.
@@ -195,28 +202,48 @@ pub struct Out {
     /// The new layout to save and load.
     pub layout: Option<Vec<Item>>,
     pub close: bool,
+    /// The « Always on top » switch was flipped: the new value for `settings_always_on_top` (Settings' own key).
+    pub topmost: Option<bool>,
+}
+
+/// Whether a left press at `cursor` grabs the window instead of a control: the 8 px rim along every edge of the
+/// card, the title (`grip`), or any spot outside the frame's interactive rects (`hot`) — Settings' own rule.
+fn drags_window(cursor: (f32, f32), card: (f32, f32), grip: [f32; 4], hot: &[[f32; 4]]) -> bool {
+    let (w, h) = card;
+    let rim = !inside([crate::dock::PAD + 8.0, crate::dock::PAD + 8.0, w - 16.0, h - 16.0], cursor);
+    let empty = !hot.iter().any(|&r| inside(r, cursor));
+    rim || empty || inside(grip, cursor)
 }
 
 impl Picker {
-    /// Centred on `work` (the main dock's monitor work area, physical px).
-    pub fn new(event_loop: &ActiveEventLoop, gpus: &mut Vec<Gpu>, work: windows::Win32::Foundation::RECT, scale: f64, items: Vec<Item>, lang: Lang, exclude: bool) -> Result<Picker, String> {
-        let (w, h) = ((W as f64 * scale) as i32, (H as f64 * scale) as i32);
+    /// Centred on `work` (the main dock's monitor work area, physical px). `topmost` = the stored
+    /// `settings_always_on_top`, as for Settings.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(event_loop: &ActiveEventLoop, gpus: &mut Vec<Gpu>, work: windows::Win32::Foundation::RECT, scale: f64, items: Vec<Item>, lang: Lang, topmost: bool, exclude: bool) -> Result<Picker, String> {
+        let (w, h) = ((W as f64 * scale * lucent_core::win32::stretch::over(&work)) as i32, (H as f64 * scale) as i32);
         let pos = ((work.left + work.right - w) / 2, (work.top + work.bottom - h) / 2);
         let mut panel = Panel::new(event_loop, gpus, pos, (W, H), RADIUS, lang, "LucentObsidianPicker", exclude)?;
+        panel.set_topmost(topmost);
         panel.show();
         // The search field takes the keyboard: the modal may be activated while it is open.
         crate::overlay::set_focusable(panel.hwnd, true);
-        Ok(Picker { panel, query: String::new(), caret: Caret::default(), cat: None, items, spans: HashMap::new(), seq: 0, grip: [0.0; 4], previews: HashMap::new(), seen: Vec::new(), wake: None, dock_view: false })
+        Ok(Picker { panel, query: String::new(), caret: Caret::default(), cat: None, items, spans: HashMap::new(), seq: 0, grip: [0.0; 4], hot: Vec::new(), previews: HashMap::new(), seen: Vec::new(), wake: None, dock_view: false })
     }
 
-    /// Input for the picker's window; a press on the title drags it.
+    /// Input for the picker's window; a press on the title, an 8 px rim or an empty spot drags it, like Settings.
     pub fn window_event(&mut self, event: &WindowEvent, key: Option<KeyIn>) {
         if let WindowEvent::Moved(p) = event {
             self.panel.moved((p.x, p.y));
             return;
         }
         if let WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } = event {
-            if inside(self.grip, self.panel.input.cursor) {
+            // The window that kept the keys beeps at every letter typed in the search.
+            if !crate::overlay::has_keyboard(self.panel.hwnd) {
+                crate::overlay::take_foreground(self.panel.hwnd);
+            }
+            // The title and an 8 px rim along every edge of the card move the window, and so does every empty spot
+            // (the heading, gaps between cards, the sidebar below the tabs), exactly as in Settings.
+            if drags_window(self.panel.input.cursor, self.panel.card, self.grip, &self.hot) {
                 let _ = self.panel.window.drag_window();
                 return;
             }
@@ -287,6 +314,11 @@ impl Picker {
         let card_h = CARD_BASE + dsize.height;
         let mut wake: Option<f32> = None;
         let mut dock_view = self.dock_view;
+        // Pointer targets of this frame (a press elsewhere drags the window) and the « Always on top » switch.
+        let mut hot = std::mem::take(&mut self.hot);
+        hot.clear();
+        let mut topmost = style.settings.settings_always_on_top;
+        let mut pin_changed = false;
         // Settings' look: a dark see-through sidebar over the desktop whatever the dock theme, with the user's accent.
         let dark = crate::ui::theme::theme("obsidian", &style.settings.accent);
         let look = Style { settings: style.settings, theme: &dark, size: style.size, lang };
@@ -311,6 +343,7 @@ impl Picker {
             ui.label(title, 17.0, 600, tx, tw, ty, Align::Start, t.text);
             grip = [tx - 6.0, ty - 16.0, tw + 12.0, 32.0];
             let field = [ui.at(sb, pad, iw), ty + 24.0, iw, 32.0];
+            hot.push(field);
             let placeholder = ui_fill(lang, "picker.search", &[("count", &CATALOG.len().to_string())]);
             ui.text_field(field, &query, &placeholder, Some(&mut caret), 12.5);
             // Categories, then the dock's own order.
@@ -331,6 +364,7 @@ impl Picker {
                         y += 10.0;
                     }
                     let row = [area[0], y, area[2], 32.0];
+                    hot.push(row);
                     let on = match c {
                         Some(c) => !dock_view && *c == cat,
                         None => dock_view,
@@ -374,13 +408,28 @@ impl Picker {
                 dock_view = false;
             }
 
-            // The pane: large title, count, close.
+            // The pane: large title, count, the « Always on top » switch (Settings' own, on `settings_always_on_top`)
+            // and close.
             let px = SIDE + 24.0;
             let pw = r[2] - px - EDGE;
             let pane = [ui.at(r, px, pw), r[1], pw, r[3]];
             let heading = if dock_view { in_dock.clone() } else { category(lang, cat.unwrap_or("All")).to_string() };
-            ui.label(&heading, 22.0, 700, ui.at(pane, 0.0, pw - 44.0), pw - 44.0, r[1] + 38.0, Align::Start, t.text);
+            let hy = r[1] + 38.0;
             let close_r = [ui.at(r, r[2] - EDGE - 30.0, 30.0), r[1] + 23.0, 30.0, 30.0];
+            let pin_label = tr(lang, "settings.alwaysOnTop");
+            let label_w = ui.measure(pin_label, 12.5, 500).min(pw * 0.3);
+            let pin_w = label_w + 8.0 + 34.0;
+            // The switch sits 12 px before the 30 px close button, as in Settings.
+            let pin_off = (pw - 42.0 - pin_w).max(0.0);
+            let head_w = (pin_off - 12.0).max(0.0);
+            ui.label(&heading, 22.0, 700, ui.at(pane, 0.0, head_w), head_w, hy, Align::Start, t.text);
+            ui.label(pin_label, 12.5, 500, ui.at(pane, pin_off, label_w), label_w, hy, Align::Start, t.muted);
+            hot.push([ui.at(pane, pin_off, pin_w), hy - 16.0, pin_w, 32.0]);
+            if ui.toggle(ui.at(pane, pin_off + label_w + 8.0, 34.0), hy, topmost) {
+                topmost = !topmost;
+                pin_changed = true;
+            }
+            hot.push(close_r);
             if ui.icon_button(close_r, glyph::CLOSE, 12.0, t.muted, None) {
                 close = true;
             }
@@ -391,6 +440,9 @@ impl Picker {
                 // One grouped list, Settings' inset card: name, move up / down, remove; hairlines between rows.
                 let list = [pane[0], top, pw, bottom - top];
                 let rh = 44.0;
+                // The list and its scroll thumb own their presses; the gaps around them still drag the window.
+                hot.push(list);
+                hot.push([ui.at(list, pw - 2.0, 14.0), list[1], 14.0, list[3]]);
                 let mut action: Option<(usize, i32)> = None;
                 ui.scroll(1, list, shown.len() as f32 * rh, |ui, scroll| {
                     if !shown.is_empty() {
@@ -438,6 +490,7 @@ impl Picker {
             // The catalog: two columns of cards, the live tile on top like the macOS widget gallery.
             let cw = (pw - GAP) / 2.0;
             let grid = [pane[0], top, pw, bottom - top];
+            hot.push([ui.at(grid, pw - 2.0, 14.0), grid[1], 14.0, grid[3]]);
             if results.is_empty() {
                 // An empty category with no search: its widgets are all turned off in Settings › Modules.
                 let msg = if query.trim().is_empty() { lucent_core::i18n::ui(lang, "picker.categoryOff").to_string() } else { ui_fill(lang, "picker.noMatch", &[("query", &query)]) };
@@ -452,6 +505,7 @@ impl Picker {
                         continue;
                     }
                     let card = [ui.at(pane, col * (cw + GAP), cw), y, cw, card_h];
+                    hot.push(card);
                     ui.quad(Quad::new(card[0], card[1], cw, card_h, t.card).radius(CARD_R));
                     let chosen = spans.get(d.id).copied().unwrap_or_else(|| default_span(d));
                     let pad = 12.0;
@@ -469,7 +523,8 @@ impl Picker {
                         let room = dw - 2.0 * dsize.padding - 12.0;
                         let span = preview_span(d, chosen, room, dsize);
                         let cx = ui.cx;
-                        let tw = widget.width(cx, &mut *ui.m, span, dsize).clamp(1.0, room);
+                        // A picker narrower than its padding leaves no room, and a clamp with its bounds the wrong way round panics.
+                        let tw = widget.width(cx, &mut *ui.m, span, dsize).clamp(1.0, room.max(1.0));
                         let th = tile_height(dsize);
                         let tile = [band[0] + (dw - tw) / 2.0, band[1] + (band[3] - th) / 2.0, tw, th];
                         let (enabled, moving, id_base, wake_before) = (ui.enabled, ui.moving, ui.id_base, ui.wake.take());
@@ -542,6 +597,7 @@ impl Picker {
         self.items = items;
         self.spans = spans;
         self.grip = grip;
+        self.hot = hot;
         self.previews = previews;
         self.seen = seen;
         // At least a second apart: a clock preview's minute, a countdown's tick.
@@ -557,7 +613,7 @@ impl Picker {
         if changed {
             self.panel.redraw();
         }
-        Out { frame, layout: changed.then(|| self.items.clone()), close }
+        Out { frame, layout: changed.then(|| self.items.clone()), close, topmost: pin_changed.then_some(topmost) }
     }
 }
 
@@ -637,7 +693,7 @@ mod tests {
 
     #[test]
     fn the_catalog_matches_the_dock() {
-        assert_eq!(CATALOG.len(), 64);
+        assert_eq!(CATALOG.len(), 68);
         for d in CATALOG {
             assert!(CATEGORIES.contains(&d.category));
             assert!(crate::widgets::KNOWN.iter().any(|(id, _)| *id == d.id), "{} unknown to the dock", d.id);
@@ -653,7 +709,7 @@ mod tests {
 
     #[test]
     fn every_widget_and_category_is_translated() {
-        let langs = ["fr", "en", "es", "de", "tr", "ar", "ja", "pt", "it", "ru", "ko", "zh", "nl", "fa", "uk", "pl"].map(|c| Lang::parse(c));
+        let langs = ["fr", "en", "es", "de", "tr", "ar", "ja", "pt", "it", "ru", "ko", "zh", "nl", "fa", "uk", "pl", "he"].map(|c| Lang::parse(c));
         for l in langs {
             for d in CATALOG.iter().filter(|d| d.id != "folder") {
                 for k in [format!("widget.{}.name", d.id), format!("widget.{}.desc", d.id), format!("category.{}", d.category)] {
@@ -664,13 +720,39 @@ mod tests {
     }
 
     #[test]
+    fn a_press_drags_from_the_rim_the_title_or_an_empty_spot_only() {
+        // 1000 × 700 card; the rim is 8 px inside the card's own PAD, the title strip and a field are controls.
+        let card = (1000.0, 700.0);
+        let inner = crate::dock::PAD + 8.0;
+        let grip = [40.0, 30.0, 300.0, 32.0];
+        let field = [30.0, 80.0, 260.0, 32.0];
+        let card_button = [400.0, 200.0, 200.0, 180.0];
+        let hot = [field, card_button];
+        // Every edge's 8 px band drags, including the corners; just inside it does not (unless empty).
+        for p in [(0.0, 0.0), (999.0, 350.0), (0.0, 699.0), (500.0, 699.0), (inner - 0.5, 350.0), (500.0, inner - 0.5)] {
+            assert!(drags_window(p, card, grip, &hot), "{p:?} is on the rim");
+        }
+        // The title drags; a control does not; an empty spot inside the card does.
+        assert!(drags_window((100.0, 40.0), card, grip, &hot), "title");
+        assert!(!drags_window((100.0, 90.0), card, grip, &hot), "search field");
+        assert!(!drags_window((500.0, 300.0), card, grip, &hot), "card");
+        assert!(drags_window((700.0, 500.0), card, grip, &hot), "empty pane");
+        assert!(drags_window((inner + 0.5, 90.0), card, grip, &[card_button]), "just inside the rim, outside the control");
+        // With no controls every press inside the rim drags (first frame, before `draw` fills `hot`).
+        assert!(drags_window((500.0, 300.0), card, [0.0; 4], &[]));
+        // The rim wins over a control drawn at the edge.
+        let edge = [0.0, 300.0, 40.0, 40.0];
+        assert!(drags_window((10.0, 310.0), card, grip, &[edge]));
+    }
+
+    #[test]
     fn search_folds_accents_takes_typos_and_synonyms() {
         let none: Vec<String> = Vec::new();
         assert!(search("meteo", None, Lang::Fr, &none).iter().any(|d| d.id == "weather"));
         assert!(search("MÉTÉO", None, Lang::Fr, &none).iter().any(|d| d.id == "weather"));
         assert!(search("usage opus", None, Lang::En, &none).iter().all(|d| d.id == "claude"));
         assert!(search("", Some("AI"), Lang::En, &none).iter().all(|d| d.category == "AI"));
-        assert_eq!(search("", None, Lang::En, &none).len(), 64);
+        assert_eq!(search("", None, Lang::En, &none).len(), 68);
         assert!(!search("", None, Lang::En, &["weather".to_string()]).iter().any(|d| d.id == "weather"));
         // smartFilter: typos and synonyms, best first.
         assert_eq!(search("wether", None, Lang::En, &none).first().map(|d| d.id), Some("weather"));

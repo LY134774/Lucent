@@ -12,8 +12,10 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
+use windows::core::BOOL;
+
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateRectRgn, DeleteObject, GDI_REGION_TYPE, GetWindowRgnBox, NULLREGION, SetWindowRgn,
 };
@@ -21,7 +23,7 @@ use windows::Win32::UI::Shell::{
     ABM_GETSTATE, ABM_SETSTATE, ABS_ALWAYSONTOP, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetPropW, GetShellWindow, IsWindowVisible, RemovePropW, SW_HIDE, SW_SHOWNA,
+    EnumWindows, GW_OWNER, GetWindow, PostMessageW, WM_CLOSE, FindWindowExW, GetPropW, GetShellWindow, IsWindowVisible, RemovePropW, SW_HIDE, SW_SHOWNA,
     SetPropW, ShowWindow,
 };
 use windows::core::w;
@@ -205,9 +207,9 @@ fn set_state(state: u32) {
 // Explorer can stall an IFolderView request while its work area is changing. Only one
 // snapshot may be in flight, and the taskbar remains usable even if Explorer stalls.
 fn try_snapshot(
-    snapshot: impl FnOnce() -> Option<super::desktop_icons::Layout> + Send + 'static,
+    snapshot: impl FnOnce() -> Option<std::sync::Arc<super::desktop_icons::Layout>> + Send + 'static,
     timeout: Duration,
-) -> Option<super::desktop_icons::Layout> {
+) -> Option<std::sync::Arc<super::desktop_icons::Layout>> {
     static BUSY: AtomicBool = AtomicBool::new(false);
     if BUSY.swap(true, Ordering::SeqCst) {
         return None;
@@ -298,14 +300,14 @@ fn auto_hide_matches(state: u32) -> bool {
     get_state() & ABS_AUTOHIDE == state & ABS_AUTOHIDE
 }
 
-fn snapshot_for_change(state: u32) -> Option<super::desktop_icons::Layout> {
+fn snapshot_for_change(state: u32) -> Option<std::sync::Arc<super::desktop_icons::Layout>> {
     if auto_hide_matches(state) {
         return None;
     }
-    try_snapshot(super::desktop_icons::snapshot, Duration::from_millis(400))
+    try_snapshot(super::desktop_icons::keep, Duration::from_millis(400))
 }
 
-fn settle(icons: Option<super::desktop_icons::Layout>, wait: bool) {
+fn settle(icons: Option<std::sync::Arc<super::desktop_icons::Layout>>, wait: bool) {
     let Some(icons) = icons else { return };
     let (done, settled) = mpsc::sync_channel(1);
     let worker = std::thread::Builder::new()
@@ -427,7 +429,7 @@ fn change_display(next: impl FnOnce(TaskbarDisplay) -> TaskbarDisplay) {
     }
 }
 
-fn apply_display(mode: TaskbarDisplay) -> Option<super::desktop_icons::Layout> {
+fn apply_display(mode: TaskbarDisplay) -> Option<std::sync::Arc<super::desktop_icons::Layout>> {
     // Keep the requested display mode so TaskbarCreated can retry once Explorer arrives.
     CURRENT_MODE.store(mode as u8, Ordering::SeqCst);
     let original = capture_original_once()?;
@@ -474,13 +476,48 @@ pub fn enforce_hidden() {
     }
 }
 
+/// Explorer turned auto-hide off by itself while the mode Lucent holds wants it on. It does that as it re-docks its
+/// taskbars after the screens changed (DisplayPort screens drop out for a few seconds when they wake up): back on its
+/// screen, the main taskbar finds a secondary one still registered as that edge's auto-hide bar from where it stood in
+/// between, gives auto-hide up and says so in a box (« Une barre d'outils est déjà masquée sur ce côté de l'écran »,
+/// measured 2026-12-15). The hidden taskbar then keeps its space reserved.
+pub fn auto_hide_dropped() -> bool {
+    replaced() && get_state() & ABS_AUTOHIDE == 0
+}
+
+/// Closes that box, as its only button (OK) would: a dialog of Explorer's owned by one of its taskbars. Only meant for
+/// right after Explorer gave auto-hide up (`auto_hide_dropped`). True when one was closed.
+pub fn close_auto_hide_box() -> bool {
+    struct Ctx {
+        trays: Vec<isize>,
+        closed: bool,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
+        let owner = unsafe { GetWindow(hwnd, GW_OWNER) }.map_or(0, |o| o.0 as isize);
+        if owner != 0 && ctx.trays.contains(&owner) && unsafe { IsWindowVisible(hwnd) }.as_bool() && super::dock::class_name(hwnd) == "#32770" {
+            ctx.closed |= unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok();
+        }
+        BOOL(1)
+    }
+    let mut ctx = Ctx { trays: find_taskbars().iter().map(|h| h.0 as isize).collect(), closed: false };
+    if ctx.trays.is_empty() {
+        return false;
+    }
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.closed
+}
+
 /// Restore for good, with a bounded opportunity to preserve icon positions on a normal quit.
 pub fn restore_for_exit() {
     QUITTING.store(true, Ordering::SeqCst);
+    let reserved = super::appbar::reserving().then(|| try_snapshot(super::desktop_icons::keep, Duration::from_millis(400))).flatten();
     super::appbar::release_all();
     let icons = DISPLAY_LOCK
         .try_lock()
-        .and_then(|_lock| restore_locked(true));
+        .and_then(|_lock| restore_locked(true)).or(reserved);
     settle(icons, true);
 }
 
@@ -509,7 +546,7 @@ pub fn restore() {
     }
 }
 
-fn restore_locked(preserve_icons: bool) -> Option<super::desktop_icons::Layout> {
+fn restore_locked(preserve_icons: bool) -> Option<std::sync::Arc<super::desktop_icons::Layout>> {
     CURRENT_MODE.store(TaskbarDisplay::Native as u8, Ordering::SeqCst);
     if !MODIFIED.load(Ordering::SeqCst) {
         return None;

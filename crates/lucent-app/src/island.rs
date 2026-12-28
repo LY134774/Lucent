@@ -6,8 +6,8 @@
 //! « Afficher les paroles » on: the card grows a line under the player with the current line of the track's synced
 //! lyrics (`Act::Lyrics`, LRCLIB), following the play position.
 //!
-//! Driven by `media:state` (media_smtc). Shown while a session has a track, over every app (fullscreen apps and games too). Drawn
-//! on change, at each new lyrics line, and at 240 fps only while a long line slides.
+//! Driven by `media:state` (media_smtc). Shown while a session has a track, over every app but a game or fullscreen app in front (it goes behind those: `overlay::start_float_keeper`). Drawn
+//! on change, at each new lyrics line, at 60 fps while its words light up, and at 240 fps only while a long line slides.
 
 use std::hash::{Hash, Hasher};
 use std::time::Instant;
@@ -22,10 +22,12 @@ use crate::panel::{Frame, Panel, Style};
 use crate::ui::paint::Align;
 use crate::widgets::Act;
 use crate::widgets::act::lyrics_key;
+use crate::widgets::caret::is_rtl;
 use crate::widgets::data::{Data, flag, num, text};
 use crate::widgets::ui::{Ui, glyph};
 use crate::ui::theme::with_alpha;
 use lucent_core::i18n::Lang;
+use lucent_core::providers::lyrics::{Line, current, progress, sung};
 use lucent_core::win32::media_smtc::MediaCommand;
 use lucent_render::Gpu;
 
@@ -127,7 +129,18 @@ pub struct Island {
     line_prev: String,
     line_at: Option<Instant>,
     lyrics_pause: PauseFade,
-    lyrics: Vec<(i64, String)>,
+    lyrics: Vec<Line>,
+}
+
+/// Is there a track to show? A new one still loading (no title yet) keeps the last one, `shown`, on screen, but only in
+/// the player it came from: a closed player's track stayed for as long as another app had an untitled session.
+fn has_track(m: &Value, shown: &Value) -> bool {
+    let loading = || {
+        !text(shown, "title").is_empty()
+            && text(m, "sourceApp") == text(shown, "sourceApp")
+            && !matches!(text(m, "status"), "Stopped" | "Closed")
+    };
+    flag(m, "available") && (!text(m, "title").is_empty() || loading())
 }
 
 /// The saved position (`{"x":…,"y":…}`, the card's top-left in screen px) if it still lands on a monitor.
@@ -141,8 +154,19 @@ pub fn saved_pos(json: Option<&str>) -> Option<(i32, i32)> {
 
 /// Default place: centred at the top of the primary work area.
 pub fn default_pos(work: RECT, scale: f64) -> (i32, i32) {
-    let w = (W as f64 * scale).round() as i32;
+    let w = (W as f64 * scale * lucent_core::win32::stretch::over(&work)).round() as i32;
     ((work.left + work.right - w) / 2, work.top + (16.0 * scale).round() as i32)
+}
+
+/// Where a lyrics line `full` px wide starts in its strip (`x`, `w`): in the middle. One wider than the strip slides
+/// across as it is sung (`t`, 0..1), held still at both ends.
+fn line_x(x: f32, w: f32, full: f32, rtl: bool, t: f32) -> f32 {
+    let over = full - w;
+    if over <= 0.0 {
+        return x - over / 2.0;
+    }
+    let off = over * ((t - 0.15) / 0.7).clamp(0.0, 1.0);
+    if rtl { x - over + off } else { x - off }
 }
 
 pub fn cover_key(src: &str) -> String {
@@ -167,21 +191,23 @@ impl Island {
 
     /// A track is there to show.
     pub fn has_track(&self) -> bool {
-        let m = self.media();
-        // A new track still loading keeps the card up with the last one.
-        flag(m, "available") && (!text(m, "title").is_empty() || !text(&self.shown, "title").is_empty())
+        has_track(self.media(), &self.shown)
     }
 
     fn playing(&self) -> bool {
         text(self.media(), "status") == "Playing"
     }
 
-    /// Show or hide for the current track and fullscreen state.
+    /// Show or hide for the current track; Lucent Stage shows it already.
     pub fn sync_visible(&mut self) {
-        if self.has_track() {
+        if self.has_track() && crate::stage::covers(crate::pinned::monitor_at(self.panel.pos)) {
+            self.panel.hide();
+        } else if self.has_track() {
             self.panel.show();
         } else {
             self.panel.hide();
+            // The next track comes up at once, not after a last look at this one.
+            self.shown = Value::Null;
         }
     }
 
@@ -216,7 +242,9 @@ impl Island {
     pub fn window_event(&mut self, event: &WindowEvent) -> bool {
         if let WindowEvent::Moved(p) = event {
             self.panel.moved((p.x, p.y));
-            if self.dragged {
+            // Only a move by hand is saved (and checked against the dock): a resize on a new track or the large player
+            // also moves the window, and once sent the island back to the dock under it.
+            if self.dragged && self.hold.is_some() {
                 self.save_at = Some(Instant::now() + std::time::Duration::from_millis(80));
             }
             return false;
@@ -345,15 +373,17 @@ impl Island {
         let recheck = recheck.into_iter().chain(lyric_wake.filter(|_| self.panel.shown)).reduce(f32::min);
         self.panel.resize(if self.big { (BIG.0, if has_lyrics { BIG.1 + LYRIC_BIG } else { BIG.1 }) } else { (W, if has_lyrics { H + LYRIC_H } else { H }) });
         let pos = Self::position(&m);
-        let line = lucent_core::providers::lyrics::current(lyrics, pos);
+        let line = current(lyrics, pos);
         let next_at = lyrics.get(line.map_or(0, |i| i + 1)).map(|l| l.0);
-        // The current line lit whole once it starts (`sung`); a line wider than the card scrolls over its time.
-        let line_t = line.map_or(0.0, |i| lucent_core::providers::lyrics::sung(lyrics, i, pos));
-        let line_p = line.map_or(0.0, |i| lucent_core::providers::lyrics::progress(lyrics, i, pos));
+        // The current line lit word by word, or whole once it starts (`sung`); a line wider than the card scrolls over its time.
+        let line_p = line.map_or(0.0, |i| progress(lyrics, i, pos));
         let line_text = line.map(|i| lyrics[i].1.clone()).unwrap_or_default();
+        let filling = line.is_some_and(|i| lyrics[i].filling(pos));
         // The ♪ of an instrumental gap is not sung: drawn whole.
-        let fill = if line_text.is_empty() { 1.0 } else { line_t };
-        let filling = !line_text.is_empty() && line_t < 1.0;
+        let fill = |ui: &mut Ui, size: f32| match line.filter(|_| !line_text.is_empty()) {
+            Some(i) => sung(&lyrics[i], pos, |s| ui.measure(&format!("{}{s}", lucent_render::DISPLAY), size, 700)),
+            None => 1.0,
+        };
         let next_text = lyrics.get(line.map_or(0, |i| i + 1)).map(|l| l.1.clone()).unwrap_or_default();
         if line != self.line_on {
             self.line_prev = self.line_on.and_then(|i| lyrics.get(i)).map(|l| l.1.clone()).unwrap_or_default();
@@ -406,7 +436,9 @@ impl Island {
                     let full = ui.measure(&shown, 15.0, 700);
                     let off = if full > lw { (full - lw) * ((line_p - 0.15) / 0.7).clamp(0.0, 1.0) } else { 0.0 };
                     let rtl = ui.rtl();
-                    let x = if rtl { lx + lw - full + off } else { lx - off };
+                    let from_right = if full > lw { is_rtl(&line_text) } else { rtl };
+                    let x = if from_right { lx + lw - full + off } else { lx - off };
+                    let lit = fill(ui, 15.0);
                     let ly = band[1] + 14.0; // cy: the line's centre
                     scrolling = playing && full > lw;
                     ui.clipped(band, |ui| {
@@ -416,7 +448,7 @@ impl Island {
                             ui.text(&p, 15.0, 700, px.max(lx - 400.0), ly + slide_e * 22.0, [1.0, 1.0, 1.0, (1.0 - slide_e) * lyric_alpha]);
                         }
                         let ink = if line_text.is_empty() { 0.62 } else { 1.0 };
-                        ui.karaoke(&shown, 15.0, 700, x, ly - (1.0 - slide_e) * 22.0, [1.0, 1.0, 1.0, ink * slide_e * lyric_alpha], fill);
+                        ui.karaoke(&shown, 15.0, 700, x, ly - (1.0 - slide_e) * 22.0, [1.0, 1.0, 1.0, ink * slide_e * lyric_alpha], lit);
                         if !next_text.is_empty() {
                             ui.label(&next_text, 12.5, 500, lx, lw, ly + 23.0, Align::Start, [1.0, 1.0, 1.0, 0.5 * slide_e * lyric_alpha]);
                         }
@@ -532,22 +564,21 @@ impl Island {
                 }
                 x += BTN + 2.0;
             }
-            // Corner: open the app that plays.
-            crate::widgets::media::open_source(ui, [ui.at(r, r[2] - 17.0, 15.0), r[1] + 1.0, 15.0, 15.0], &m, muted);
+            // Corner: open the app that plays, ending where the Next button starts (#159).
+            crate::widgets::media::open_source(ui, [ui.at(r, r[2] - 17.0, 15.0), r[1] + 1.0, 15.0, 11.0], &m, muted);
             // The grip: art and text.
             let gw = r[2] - CONTROLS;
             grip = [ui.at(r, 0.0, gw), r[1], gw, r[3]];
             if has_lyrics {
-                // The current line under the player, Liner's way: white, bold, one line (the instrumental gaps: ♪).
+                // The current line in the middle of the strip under the player: white, bold, one line (the instrumental gaps: ♪).
                 let lw = r[2] - 2.0 * (INSET + 2.0);
                 // Display face (Segoe UI Variable), Liner's look; the marker is stripped by the renderer.
                 let shown = if line_text.is_empty() { "\u{266A}".to_string() } else { format!("{}{line_text}", lucent_render::DISPLAY) };
-                let ly = r[1] + H + LYRIC_H / 2.0 - 6.0;
+                let ly = r[1] + H + LYRIC_H / 2.0;
                 let full = ui.measure(&shown, 14.0, 700);
                 let lx = ui.at(r, INSET + 2.0, lw);
-                // A line wider than the card slides from right to left as it is sung, held still at both ends.
-                let off = if full > lw { (full - lw) * ((line_p - 0.15) / 0.7).clamp(0.0, 1.0) } else { 0.0 };
-                let x = if rtl { lx + lw - full + off } else { lx - off };
+                let x = line_x(lx, lw, full, is_rtl(&line_text), line_p);
+                let lit = fill(ui, 14.0);
                 // The lyrics band: the old line slides down and fades out, the new one comes down from the top.
                 let band = [lx, r[1] + H, lw, LYRIC_H];
                 let ink = if line_text.is_empty() { muted } else { white };
@@ -555,11 +586,13 @@ impl Island {
                 ui.clipped(band, |ui| {
                     if slide < 1.0 && !prev.is_empty() {
                         let a = (1.0 - slide_e) * lyric_alpha;
-                        let px = if rtl { lx + lw - ui.measure(&format!("{}{prev}", lucent_render::DISPLAY), 14.0, 700) } else { lx };
-                        ui.text(&format!("{}{prev}", lucent_render::DISPLAY), 14.0, 700, px.max(lx - 400.0), ly + slide_e * LYRIC_H * 0.8, [1.0, 1.0, 1.0, a]);
+                        let old = format!("{}{prev}", lucent_render::DISPLAY);
+                        // It was sung to its end: a long one leaves from where it slid to.
+                        let px = line_x(lx, lw, ui.measure(&old, 14.0, 700), is_rtl(&prev), 1.0);
+                        ui.text(&old, 14.0, 700, px, ly + slide_e * LYRIC_H * 0.8, [1.0, 1.0, 1.0, a]);
                     }
                     let y = ly - (1.0 - slide_e) * LYRIC_H * 0.8;
-                    ui.karaoke(&shown, 14.0, 700, x, y, with_alpha(ink, slide_e * lyric_alpha), fill);
+                    ui.karaoke(&shown, 14.0, 700, x, y, with_alpha(ink, slide_e * lyric_alpha), lit);
                 });
             }
         });
@@ -606,6 +639,31 @@ mod tests {
         assert_eq!(fade.sample(true, 3_000, true).0, 1.0);
         assert_eq!(fade.sample(true, 3_500, true), (0.0, None));
     }
+
+
+    #[test]
+    fn a_lyrics_line_sits_in_the_middle_and_a_long_one_slides_across() {
+        let at = |full: f32, rtl: bool| [0.0, 0.5, 1.0].map(|t| line_x(8.0, 100.0, full, rtl, t).round());
+        assert_eq!(at(40.0, false), [38.0; 3]);
+        assert_eq!(at(40.0, true), [38.0; 3]);
+        // 60 px too long: from its first word to its last one.
+        assert_eq!(at(160.0, false), [8.0, -22.0, -52.0]);
+        assert_eq!(at(160.0, true), [-52.0, -22.0, 8.0]);
+    }
+
+    #[test]
+    fn a_closed_players_track_leaves_the_island() {
+        let m = |app: &str, title: &str, status: &str| serde_json::json!({ "available": true, "sourceApp": app, "title": title, "status": status });
+        let song = m("Spotify.exe", "Song", "Playing");
+        assert!(has_track(&song, &Value::Null));
+        // Between two tracks the same player names nothing for a moment.
+        assert!(has_track(&m("Spotify.exe", "", "Changing"), &song));
+        assert!(!has_track(&m("Spotify.exe", "", "Stopped"), &song));
+        // Spotify is closed; a browser still has a session with no title.
+        assert!(!has_track(&m("Chrome", "", "Paused"), &song));
+        assert!(!has_track(&serde_json::json!({ "available": false }), &song));
+    }
+
     #[test]
     fn a_saved_position_needs_both_coordinates() {
         assert_eq!(saved_pos(None), None);

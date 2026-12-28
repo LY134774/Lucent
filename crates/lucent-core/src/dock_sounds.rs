@@ -136,12 +136,13 @@ impl Default for Choice {
 #[serde(default)]
 pub struct DockSounds {
     pub volume: u8,
+    pub lucent_original: bool,
     choices: BTreeMap<Action, Choice>,
 }
 
 impl Default for DockSounds {
     fn default() -> Self {
-        let mut settings = Self { volume: 40, choices: BTreeMap::new() };
+        let mut settings = Self { volume: 40, lucent_original: false, choices: BTreeMap::new() };
         settings.apply_preset(PRESETS[DEFAULT_THEME].0);
         settings
     }
@@ -165,6 +166,7 @@ impl DockSounds {
     }
 
     pub fn preset(&self) -> Option<&'static str> {
+        if self.lucent_original { return Some("lucent-original"); }
         PRESETS.iter().enumerate().find_map(|(index, (id, _, _))| {
             Action::ALL.iter().all(|&action| self.voice(action) == action.in_preset(index)).then_some(*id)
         })
@@ -175,7 +177,12 @@ impl DockSounds {
     }
 
     pub fn apply_preset(&mut self, id: &str) {
+        if id == "lucent-original" {
+            self.lucent_original = true;
+            return;
+        }
         if let Some(index) = PRESETS.iter().position(|(key, _, _)| *key == id) {
+            self.lucent_original = false;
             for action in Action::ALL {
                 self.choices.insert(action, Choice { voice: action.in_preset(index) });
             }

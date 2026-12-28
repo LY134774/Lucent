@@ -27,6 +27,8 @@ pub fn view<'a>(cx: &Cx<'a>, id: &str) -> View<'a> {
 pub enum Mark<'a> {
     Glyph(char),
     Brand(&'a str),
+    /// An AI service's logo, as « Plain AI logos » wants it.
+    Ai(&'a str),
 }
 
 impl View<'_> {
@@ -36,24 +38,30 @@ impl View<'_> {
     }
 }
 
-/// The unconfigured / error / loading tile. A click on an error tile refetches.
-// shortcut: « Set up » cannot open Settings yet (the Settings window is Step 3b); the click refetches instead.
+/// The unconfigured / error / loading tile. A click on an error tile refetches; on « Set up » it opens Settings on
+/// the row that configures the provider.
 pub fn state_tile(ui: &mut Ui, r: [f32; 4], span: Span, id: &str, mark: Mark, name: &str, v: &View) {
     let cx = ui.cx;
-    let loading = v.status == "loading";
+    let loading = matches!(v.status, "loading" | "refreshing");
     if ui.card(r, !loading) {
-        ui.act(Act::Refresh(id.to_string()));
+        if v.status == "unconfigured" {
+            ui.act(Act::Setup(id.to_string()));
+        } else {
+            ui.act(Act::Refresh(id.to_string()));
+        }
     }
     let cy = r[1] + r[3] / 2.0;
     let (text_c, muted) = (cx.theme.text, cx.theme.muted);
+    let r = if span == Span::One && cx.settings.side() { alone(r, if matches!(mark, Mark::Glyph(_)) { 18.0 } else { 22.0 }) } else { r };
     let gs = match mark {
         Mark::Glyph(g) => {
             ui.glyph(g, 18.0, ui.at(r, 10.0, 18.0) + 9.0, cy, text_c);
             18.0
         }
-        Mark::Brand(b) => {
+        Mark::Brand(b) | Mark::Ai(b) => {
             let s = 22.0_f32.min(r[3] - 8.0);
-            super::brand::brand(ui, b, ui.at(r, 10.0, s), cy - s / 2.0, s);
+            let draw = if matches!(mark, Mark::Ai(_)) { super::brand::ai_logo } else { super::brand::brand };
+            draw(ui, b, ui.at(r, 10.0, s), cy - s / 2.0, s);
             s
         }
     };
@@ -73,7 +81,11 @@ pub fn state_tile(ui: &mut Ui, r: [f32; 4], span: Span, id: &str, mark: Mark, na
     let small = cx.size.small;
     if v.status == "error" {
         ui.glyph(glyph::FLAG, 9.0, ui.at(r, x, 10.0) + 5.0, cy + crate::widgets::ls(8.0), AMBER);
-        ui.label(&line, small, 400, ui.at(r, x + 14.0, w - 14.0), w - 14.0, cy + crate::widgets::ls(8.0), Align::Start, c);
+        let (tx, tw) = (ui.at(r, x + 14.0, w - 14.0), w - 14.0);
+        let hovered = ui.hovered(r);
+        if !ui.marquee(&line, small, 400, tx, tw, cy + crate::widgets::ls(8.0), c, hovered) {
+            ui.label(&line, small, 400, tx, tw, cy + crate::widgets::ls(8.0), Align::Start, c);
+        }
     } else {
         ui.label(&line, small, 400, ui.at(r, x, w), w, cy + crate::widgets::ls(8.0), Align::Start, c);
     }
@@ -92,6 +104,19 @@ pub fn parts(ui: &mut Ui, r: [f32; 4], x: f32, w: f32, cy: f32, size: f32, weigh
         }
         off += ui.label(t, size, weight, ui.at(r, x + off, room), room, cy, Align::Start, *c) + space;
     }
+}
+
+/// The part of `r` where a `s` px mark at offset 10 sits in the middle: a side bar's tile with a mark and no text.
+pub fn alone(r: [f32; 4], s: f32) -> [f32; 4] {
+    [r[0] + (r[2] - s) / 2.0 - 10.0, r[1], s + 20.0, r[3]]
+}
+
+/// The provider's brand tile, 16 px over its figure: a side bar's small tile. False when the tile keeps its row.
+pub fn stacked(ui: &mut Ui, r: [f32; 4], span: Span, id: &str, value: &str, color: lucent_render::Rgba) -> bool {
+    let Some((x, y)) = ui.stacked(r, span, value, color) else { return false };
+    let s = crate::widgets::ls(16.0);
+    super::brand::brand(ui, id, x - s / 2.0, y - s / 2.0, s);
+    true
 }
 
 /// The provider's brand tile at the reading start of `r`, `s` px, vertically centred; returns the offset after it.

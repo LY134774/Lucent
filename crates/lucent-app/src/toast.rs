@@ -7,6 +7,7 @@
 //! underdamped spring and leaves shrinking and fading; the windows are destroyed once it is gone, so nothing draws
 //! (and no window exists) while no toast shows.
 
+use lucent_core::win32::sfx::{self, Sfx};
 use std::time::{Duration, Instant};
 
 use lucent_core::i18n::Lang;
@@ -42,7 +43,7 @@ pub struct Toast {
     pub id: String,
     pub title: String,
     pub subtitle: Option<String>,
-    /// calendar | ai | revenue | renewal | system | prayer, plus success / warning for results and failures.
+    /// calendar | ai | revenue | renewal | system | prayer | track, plus success / warning for results and failures.
     pub kind: Option<String>,
     pub action_label: Option<String>,
     pub action: Option<ToastAction>,
@@ -88,6 +89,7 @@ fn kind_mark(kind: Option<&str>, accent: Rgba) -> (char, Rgba) {
         "ai" => (glyph::PULSE, rgba(0xD9, 0x77, 0x57, 1.0)),
         "revenue" => (glyph::UP, rgba(0x22, 0xC5, 0x5E, 1.0)),
         "renewal" => (glyph::REFRESH, AMBER),
+        "track" => (glyph::MUSIC, accent),
         "prayer" => (glyph::MOON, oklch(0.80, 0.12, 85.0, 1.0)),
         "success" => (glyph::CHECK, rgba(0x22, 0xC5, 0x5E, 1.0)),
         "warning" => (glyph::WARNING, AMBER),
@@ -106,6 +108,12 @@ pub struct Anchor {
     pub scale: f64,
 }
 
+impl Anchor {
+    fn near(self, o: Anchor) -> bool {
+        (self.center_x - o.center_x).abs() <= 1 && (self.edge_y - o.edge_y).abs() <= 1 && (self.up, self.scale) == (o.up, o.scale)
+    }
+}
+
 /// One underdamped spring step (`cubic-bezier(0.2, 0.9, 0.3, 1.1)`'s small overshoot), sub-stepped for stability.
 fn spring(mut x: f32, mut v: f32, dt: f32) -> (f32, f32) {
     const K: f32 = 420.0;
@@ -117,6 +125,13 @@ fn spring(mut x: f32, mut v: f32, dt: f32) -> (f32, f32) {
         x += v * h;
     }
     (x, v)
+}
+
+impl Anchor {
+    /// Left edge of the cards, screen px.
+    fn left(&self) -> i32 {
+        self.center_x - (W as f64 * self.scale * lucent_core::win32::stretch::at(self.center_x, self.edge_y) / 2.0).round() as i32
+    }
 }
 
 /// Card tops (screen px) for heights listed newest first.
@@ -200,7 +215,7 @@ impl Toasts {
             self.relayout();
             return Ok(());
         }
-        let x = anchor.center_x - (W as f64 * anchor.scale / 2.0).round() as i32;
+        let x = anchor.left();
         let panel = Panel::new(event_loop, gpus, (x, anchor.edge_y), (W, spec.height()), RADIUS, lang, "LucentObsidianToast", exclude)?;
         let dir = if anchor.up { 1.0 } else { -1.0 };
         self.live.push(Live { spec, panel, remaining, since: Some(Instant::now()), leaving: false, y: RISE * dir, vy: 0.0, show: 0.0, slot: (x, anchor.edge_y), last: Instant::now() });
@@ -213,6 +228,7 @@ impl Toasts {
         if let Some(l) = self.live.last_mut() {
             l.panel.show();
         }
+        sfx::play(Sfx::Notify);
         Ok(())
     }
 
@@ -221,7 +237,7 @@ impl Toasts {
         let Some(anchor) = self.anchor else { return };
         let heights: Vec<f32> = self.live.iter().rev().map(|l| l.panel.card.1).collect();
         let tops = stack(anchor, &heights);
-        let x = anchor.center_x - (W as f64 * anchor.scale / 2.0).round() as i32;
+        let x = anchor.left();
         for (l, top) in self.live.iter_mut().rev().zip(tops) {
             if l.slot != (x, top) {
                 // Keep the card where it is on screen: the spring carries it to the new slot.
@@ -233,9 +249,10 @@ impl Toasts {
         }
     }
 
-    /// The dock moved (monitor, edge, size): the stack follows.
+    /// The dock moved (monitor, edge, size): the stack follows. Not its width breathing under the cursor, which rounds a
+    /// pixel either way on every frame.
     pub fn set_anchor(&mut self, anchor: Anchor) {
-        if self.anchor != Some(anchor) && !self.live.is_empty() {
+        if !self.anchor.is_some_and(|a| a.near(anchor)) && !self.live.is_empty() {
             self.anchor = Some(anchor);
             self.relayout();
         }
@@ -243,6 +260,12 @@ impl Toasts {
 
     pub fn dismiss_all(&mut self) {
         self.live.iter_mut().for_each(Live::dismiss);
+    }
+
+    pub fn set_excluded(&self, exclude: bool) {
+        for l in &self.live {
+            crate::overlay::set_excluded(l.panel.hwnd, exclude);
+        }
     }
 
     /// Input for a toast's window.
@@ -355,6 +378,7 @@ impl Toasts {
             match acted {
                 Some(Some(ToastAction::Open { target })) => ui.act(Act::OpenTarget(target)),
                 Some(Some(ToastAction::Window { label })) if label == "settings" => ui.act(Act::LucentSettings),
+                Some(Some(ToastAction::Window { label })) if label == "admin-keys" => ui.act(Act::UpdateAdminKeys),
                 _ => {}
             }
             // Any click on the card ends it (the buttons included, once they ran).
@@ -401,6 +425,13 @@ mod tests {
         assert_eq!(up, vec![928, 840]);
         let down = stack(Anchor { center_x: 0, edge_y: 50, up: false, scale: 2.0 }, &[60.0, 80.0]);
         assert_eq!(down, vec![74, 210]);
+    }
+
+    #[test]
+    fn a_pixel_of_rounding_never_moves_the_stack() {
+        let a = Anchor { center_x: 960, edge_y: 1000, up: true, scale: 1.5 };
+        assert!(a.near(Anchor { center_x: 961, ..a }));
+        assert!(!a.near(Anchor { edge_y: 990, ..a }) && !a.near(Anchor { scale: 1.0, ..a }));
     }
 
     #[test]

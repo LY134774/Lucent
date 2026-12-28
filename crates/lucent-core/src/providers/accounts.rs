@@ -1,8 +1,7 @@
 //! One-click AI account sign-in and local CLI credential auto-detection.
 //!
 //! lucent never runs its own OAuth client. "Se connecter avec …" opens the provider's official
-//! CLI login (`claude auth login`, `codex login`, `gemini`) in a console; the browser flow writes
-//! the CLI's credential file, which lucent watches and then reads:
+//! CLI login (`claude auth login`, `codex login`, `gemini`) in a console; the browser flow writes the CLI's credential file, which lucent watches and then reads:
 //!
 //! * Claude Code: `%USERPROFILE%\.claude\.credentials.json` (`claudeAiOauth.accessToken`). When the
 //!   access token is expired it is refreshed with the stored `refreshToken` exactly as Claude Code
@@ -17,17 +16,23 @@
 //! Every AI usage provider is one [`AiProvider`] in [`AI_PROVIDERS`]: adding one = a descriptor, its icon in the
 //! dock's `brand.rs`, a catalog row and its strings (see the `antigravity` entry).
 
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::Utc;
 use once_cell::sync::Lazy;
 use serde::Serialize;
 use serde_json::{Value, json};
+use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+use windows::Win32::System::Threading::{CREATE_NEW_CONSOLE, CREATE_NO_WINDOW};
+use windows::core::{PCWSTR, w};
 
 use crate::host::HostRef;
 use crate::storage::secrets;
-use crate::win32::apps_enum;
 
 /// Claude Code's public OAuth client (from the CLI itself) and token endpoint.
 const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
@@ -54,8 +59,10 @@ pub struct Login {
     pub exe: &'static [&'static str],
     /// Arguments of the sign-in command ("" = it signs in on first launch).
     pub args: &'static str,
-    /// Official npm package run through npx when the CLI is not installed.
-    pub npm: Option<&'static str>,
+    /// Exits 0 when signed in, wherever the CLI keeps its sign-in (file, keyring, environment).
+    pub status: Option<&'static [&'static str]>,
+    /// Official page that explains the install by hand.
+    pub page: &'static str,
     pub creds: Creds,
     /// Plan hint shown next to « Connecté »: JSON pointer in the credential file and a prefix.
     pub detail: Option<(&'static str, &'static str)>,
@@ -64,8 +71,8 @@ pub struct Login {
 pub enum Creds {
     /// A JSON file under %USERPROFILE%; signed in once any of the pointers holds a non-empty string.
     File { path: &'static str, signed_in: &'static [&'static str] },
-    /// Kept in the OS keyring by the CLI: signed in when it exits 0 with these arguments.
-    CliStatus(&'static [&'static str]),
+    /// Kept in the OS keyring by the CLI: only its `status` command knows.
+    Keyring,
 }
 
 pub enum Usage {
@@ -82,7 +89,8 @@ pub const AI_PROVIDERS: &[AiProvider] = &[
         login: Some(Login {
             exe: &["claude.exe", "claude.cmd"],
             args: "auth login",
-            npm: Some("@anthropic-ai/claude-code"),
+            status: Some(&["auth", "status"]),
+            page: "https://code.claude.com/docs/en/setup",
             creds: Creds::File { path: ".claude\\.credentials.json", signed_in: &["/claudeAiOauth/refreshToken", "/claudeAiOauth/accessToken"] },
             detail: Some(("/claudeAiOauth/subscriptionType", "Claude ")),
         }),
@@ -95,7 +103,8 @@ pub const AI_PROVIDERS: &[AiProvider] = &[
         login: Some(Login {
             exe: &["codex.exe", "codex.cmd"],
             args: "login",
-            npm: Some("@openai/codex"),
+            status: Some(&["login", "status"]),
+            page: "https://github.com/openai/codex",
             creds: Creds::File { path: ".codex\\auth.json", signed_in: &["/tokens/access_token"] },
             detail: Some(("/auth_mode", "")),
         }),
@@ -109,7 +118,8 @@ pub const AI_PROVIDERS: &[AiProvider] = &[
             exe: &["gemini.exe", "gemini.cmd"],
             // The Gemini CLI signs in on first launch ("Login with Google").
             args: "",
-            npm: Some("@google/gemini-cli"),
+            status: None,
+            page: "https://github.com/google-gemini/gemini-cli",
             creds: Creds::File { path: ".gemini\\oauth_creds.json", signed_in: &["/refresh_token", "/access_token"] },
             detail: None,
         }),
@@ -122,9 +132,9 @@ pub const AI_PROVIDERS: &[AiProvider] = &[
         login: Some(Login {
             exe: &["agy.exe", "agy.cmd"],
             args: "login",
-            // Installed by Google's own script (antigravity.google/docs/cli), not npm.
-            npm: None,
-            creds: Creds::CliStatus(&["login", "--status"]),
+            status: Some(&["login", "--status"]),
+            page: "https://antigravity.google/docs/cli",
+            creds: Creds::Keyring,
             detail: None,
         }),
         manual_secrets: &[],
@@ -135,10 +145,25 @@ pub const AI_PROVIDERS: &[AiProvider] = &[
     AiProvider { id: "grok", name: "Grok", login: None, manual_secrets: &["xai_management_key"], usage: Usage::Builtin },
     AiProvider { id: "deepseek", name: "DeepSeek", login: None, manual_secrets: &["deepseek_api_key"], usage: Usage::Builtin },
     AiProvider { id: "glm", name: "GLM", login: None, manual_secrets: &["glm_api_key"], usage: Usage::Builtin },
+    AiProvider { id: "minimax", name: "MiniMax", login: None, manual_secrets: &["minimax_api_key"], usage: Usage::Builtin },
 ];
 
 pub fn ai(id: &str) -> Option<&'static AiProvider> {
     AI_PROVIDERS.iter().find(|p| p.id == id)
+}
+
+/// Base URL of MiniMax's API for the Settings › Accounts region (`cn` default, `global` for api.minimax.io).
+pub fn minimax_base(region: &str) -> &'static str {
+    if region.eq_ignore_ascii_case("global") { "https://api.minimax.io" } else { "https://api.minimaxi.com" }
+}
+
+/// A readable error for MiniMax's in-band `base_resp.status_code` (never exposes upstream text).
+pub fn minimax_error(code: i64) -> String {
+    match code {
+        1003 => "MiniMax key is not allowed for this region (check Settings › Accounts › MiniMax region)".into(),
+        1004 | 1016 | 2049 => "MiniMax subscription key is invalid or expired (use an M Plan key)".into(),
+        other => format!("MiniMax API error {other}"),
+    }
 }
 
 /// Serializes refreshes: two concurrent refreshes would burn the single-use refresh token.
@@ -152,7 +177,7 @@ fn home() -> Option<PathBuf> {
 pub fn credentials_path(provider: &str) -> Option<PathBuf> {
     match ai(provider)?.login.as_ref()?.creds {
         Creds::File { path, .. } => home().map(|h| h.join(path)),
-        Creds::CliStatus(_) => None,
+        Creds::Keyring => None,
     }
 }
 
@@ -213,7 +238,7 @@ async fn refresh_claude(path: &PathBuf, client: &reqwest::Client, force: bool) -
             return Ok(token);
         }
     }
-    let refresh = str_at(&creds, "/claudeAiOauth/refreshToken").ok_or("Claude Code session expired. Use « Se connecter avec Claude »")?;
+    let refresh = str_at(&creds, "/claudeAiOauth/refreshToken").ok_or("Claude Code session expired. Use « Sign in with Claude »")?;
     let scopes = creds
         .pointer("/claudeAiOauth/scopes")
         .and_then(|s| s.as_array())
@@ -228,7 +253,7 @@ async fn refresh_claude(path: &PathBuf, client: &reqwest::Client, force: bool) -
     let status = resp.status();
     let body: Value = resp.json().await.map_err(|e| format!("invalid token response: {e}"))?;
     if !status.is_success() {
-        return Err(format!("Claude token refresh failed (HTTP {}). Use « Se connecter avec Claude »", status.as_u16()));
+        return Err(format!("Claude token refresh failed (HTTP {}). Use « Sign in with Claude »", status.as_u16()));
     }
     let token = apply_claude_refresh(&mut creds, &body, Utc::now().timestamp_millis())?;
     write_atomic(path, &creds)?;
@@ -340,13 +365,16 @@ pub fn cli_signed_in(provider: &str, creds: &Value) -> bool {
     }
 }
 
-/// Signed in through the CLI: its credential file, or its own status command for keyring CLIs. Blocking.
-fn signed_in(provider: &str, creds: Option<&Value>) -> bool {
-    match ai(provider).and_then(|p| p.login.as_ref()).map(|l| &l.creds) {
-        Some(Creds::File { .. }) => creds.is_some_and(|c| cli_signed_in(provider, c)),
-        Some(Creds::CliStatus(args)) => find_cli(provider).is_some_and(|exe| run_cli(&exe, args, CLI_STATUS_TIMEOUT).is_ok_and(|(ok, _)| ok)),
-        None => false,
-    }
+/// Signed in through the CLI: its credential file says so, or its own status command does. Blocking.
+fn signed_in(p: &AiProvider, exe: Option<&Path>) -> bool {
+    let Some(login) = &p.login else { return false };
+    credentials_path(p.id).and_then(|f| read_json(&f)).is_some_and(|c| cli_signed_in(p.id, &c))
+        || exe.zip(login.status).is_some_and(|(exe, args)| run_cli(exe, args, CLI_STATUS_TIMEOUT).is_ok_and(|(ok, _)| ok))
+}
+
+/// Can the CLI answer: installed and signed in? Blocking.
+pub fn cli_ready(provider: &str) -> bool {
+    ai(provider).zip(find_cli(provider)).is_some_and(|(p, exe)| signed_in(p, Some(&exe)))
 }
 
 const CLI_STATUS_TIMEOUT: Duration = Duration::from_secs(15);
@@ -355,28 +383,47 @@ const CLI_MAX_OUTPUT: usize = 1 << 20;
 
 /// Run a provider CLI with no console window, stdin closed and a time limit. `(exit 0, stdout)`.
 pub fn run_cli(exe: &Path, args: &[&str], timeout: Duration) -> Result<(bool, Vec<u8>), String> {
-    use std::io::Read;
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    run_cli_io(exe, args, None, None, timeout).map(|(ok, out, _)| (ok, out))
+}
+
+/// `run_cli` with text written to its stdin, a working folder, and its stderr kept too: `(exit 0, stdout, stderr)`.
+pub fn run_cli_io(exe: &Path, args: &[&str], input: Option<&str>, cwd: Option<&Path>, timeout: Duration) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
     let name = exe.file_name().map_or_else(|| exe.display().to_string(), |n| n.to_string_lossy().into_owned());
-    let mut child = Command::new(exe)
-        .args(args)
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        // An npm CLI is a .cmd that calls `node`: it has to be found too.
+        .env("PATH", path_of(&search_dirs()))
         // agy: never self-update from a background poll.
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("could not start {name}: {e}"))?;
-    let mut out = child.stdout.take().ok_or("no stdout pipe")?;
-    // Drained on its own thread so a chatty CLI never blocks on a full pipe.
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = (&mut out).take(CLI_MAX_OUTPUT as u64 + 1).read_to_end(&mut buf);
-        buf
-    });
+        .stderr(if input.is_some() || cwd.is_some() { Stdio::piped() } else { Stdio::null() })
+        .creation_flags(CREATE_NO_WINDOW.0);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("could not start {name}: {e}"))?;
+    if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
+        let text = text.to_string();
+        // Written on its own thread: a CLI that reads late never deadlocks us. Dropping it closes stdin.
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(text.as_bytes());
+        });
+    }
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        // Drained on its own thread so a chatty CLI never blocks on a full pipe.
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = (&mut p).take(CLI_MAX_OUTPUT as u64 + 1).read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let reader = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let errors = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
     let started = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
@@ -393,13 +440,14 @@ pub fn run_cli(exe: &Path, args: &[&str], timeout: Duration) -> Result<(bool, Ve
     if buf.len() > CLI_MAX_OUTPUT {
         return Err(format!("{name} printed more than 1 MiB"));
     }
-    Ok((status.success(), buf))
+    Ok((status.success(), buf, errors.join().unwrap_or_default()))
 }
 
 pub fn status(app: &HostRef, provider: &str) -> AccountStatus {
     let use_cli = app.settings().providers.use_local_cli_credentials;
     let creds = credentials_path(provider).and_then(|p| read_json(&p));
-    let cli = use_cli && signed_in(provider, creds.as_ref());
+    let exe = find_cli(provider);
+    let cli = use_cli && ai(provider).is_some_and(|p| signed_in(p, exe.as_deref()));
     let names = secrets::names(app.db());
     let manual = ai(provider).is_some_and(|p| p.manual_secrets.iter().any(|k| names.iter().any(|n| n == k)));
     let detail = ai(provider)
@@ -410,7 +458,7 @@ pub fn status(app: &HostRef, provider: &str) -> AccountStatus {
         provider: provider.to_string(),
         connected: cli || manual,
         source: if manual { "manual" } else if cli { "cli" } else { "none" },
-        cli_installed: find_cli(provider).is_some(),
+        cli_installed: exe.is_some(),
         detail: if cli { detail } else { None },
     }
 }
@@ -419,83 +467,124 @@ pub fn status(app: &HostRef, provider: &str) -> AccountStatus {
 // Login
 // ---------------------------------------------------------------------------------------------
 
-/// Look for an executable on PATH (plus a couple of per-user install dirs).
-fn which(names: &[&str]) -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-    if let Some(h) = home() {
-        dirs.push(h.join(".local\\bin"));
-    }
-    if let Some(ad) = std::env::var_os("APPDATA") {
-        dirs.push(PathBuf::from(ad).join("npm"));
-    }
-    // Google's Antigravity CLI installer puts agy here.
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        dirs.push(PathBuf::from(local).join("agy\\bin"));
-    }
+/// A PATH as Windows keeps it now (`%VARS%` expanded).
+fn registry_path(root: HKEY, key: PCWSTR) -> Option<OsString> {
+    let get = |buf: Option<*mut core::ffi::c_void>, size: &mut u32| unsafe { RegGetValueW(root, key, w!("Path"), RRF_RT_REG_SZ, None, buf, Some(size)) };
+    let mut size = 0u32;
+    get(None, &mut size).ok().ok()?;
+    let mut buf = vec![0u16; size as usize / 2 + 1];
+    size = (buf.len() * 2) as u32;
+    get(Some(buf.as_mut_ptr().cast()), &mut size).ok().ok()?;
+    let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    Some(OsString::from_wide(&buf[..end]))
+}
+
+/// Where the CLIs can be: Lucent's PATH, then the PATH of today (Lucent keeps the one of the moment it started, so a tool
+/// installed since is only in the registry's), then the folders the official installers use.
+fn search_dirs() -> Vec<PathBuf> {
+    let paths = [
+        std::env::var_os("PATH"),
+        registry_path(HKEY_CURRENT_USER, w!("Environment")),
+        registry_path(HKEY_LOCAL_MACHINE, w!(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")),
+    ];
+    let mut dirs: Vec<PathBuf> = paths.iter().flatten().flat_map(std::env::split_paths).collect();
+    let under = |var: &str, sub: &str| std::env::var_os(var).map(|d| PathBuf::from(d).join(sub));
+    dirs.extend(under("USERPROFILE", r".local\bin"));
+    dirs.extend(under("APPDATA", "npm"));
+    dirs.extend(under("LOCALAPPDATA", r"agy\bin"));
+    dirs.extend(under("LOCALAPPDATA", r"Microsoft\WinGet\Links"));
+    dirs.extend(under("LOCALAPPDATA", r"Microsoft\WindowsApps"));
+    let mut seen = std::collections::HashSet::new();
+    dirs.retain(|d| !d.as_os_str().is_empty() && seen.insert(d.to_string_lossy().trim_end_matches('\\').to_lowercase()));
+    dirs
+}
+
+fn path_of(dirs: &[PathBuf]) -> OsString {
+    std::env::join_paths(dirs).unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default())
+}
+
+fn which(names: &[&str], dirs: &[PathBuf]) -> Option<PathBuf> {
     dirs.iter().flat_map(|d| names.iter().map(move |n| d.join(n))).find(|p| p.is_file())
 }
 
 pub fn find_cli(provider: &str) -> Option<PathBuf> {
-    which(ai(provider)?.login.as_ref()?.exe)
+    which(ai(provider)?.login.as_ref()?.exe, &search_dirs())
 }
 
-/// Command line run in the login console: the installed CLI, or its official npm package via npx.
-pub fn login_command(provider: &str, cli: Option<&PathBuf>, has_npx: bool) -> Option<String> {
-    let login = ai(provider)?.login.as_ref()?;
-    let base = match cli {
-        Some(path) => format!("\"{}\"", path.display()),
-        None if has_npx => format!("npx -y {}", login.npm?),
-        None => return None,
-    };
-    Some(if login.args.is_empty() { base } else { format!("{base} {}", login.args) })
+fn login_command(login: &Login, cli: &Path) -> String {
+    format!("\"{}\" {}", cli.display(), login.args).trim_end().to_string()
+}
+
+/// Run a command in a console the user sees. It closes by itself, and stays open on a failure so the reason can be read.
+fn open_console(name: &str, command: &str, dirs: &[PathBuf]) -> Result<Child, String> {
+    // Tests run the same commands with no window.
+    let flags = if cfg!(test) { CREATE_NO_WINDOW } else { CREATE_NEW_CONSOLE };
+    Command::new("cmd.exe")
+        .raw_arg(format!("/d /s /c \"title Lucent - {name} & {command} || pause\""))
+        .env("PATH", path_of(dirs))
+        .creation_flags(flags.0)
+        .spawn()
+        .map_err(|e| format!("could not open a console: {e}"))
 }
 
 fn modified(path: &PathBuf) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// Open the provider's CLI login in a console; the returned future watches its credential file and emits
-/// `account:connected` (and refreshes the provider) once new credentials land. Spawn it on a Tokio runtime.
-pub fn start_login(app: &HostRef, provider: &str) -> Result<impl std::future::Future<Output = ()> + Send + 'static, String> {
-    let p = ai(provider).filter(|p| p.login.is_some()).ok_or_else(|| format!("no sign-in flow for '{provider}'"))?;
-    // None for a keyring CLI: watched through its status command instead of a file.
-    let path = credentials_path(provider);
-    if path.is_none() && matches!(p.login.as_ref().map(|l| &l.creds), Some(Creds::File { .. })) {
-        return Err("USERPROFILE is not set".into());
-    }
-    let has_npx = which(&["npx.cmd", "npx.exe"]).is_some();
-    let command = login_command(provider, find_cli(provider).as_ref(), has_npx)
-        .ok_or("CLI introuvable : installez Node.js (npx) ou la CLI officielle du fournisseur")?;
-    apps_enum::shell_open("cmd.exe", Some(&format!("/k title Lucent - {} & {command}", p.name)))?;
+/// Why a sign-in did not connect: a code the app words in the user's language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SignInError {
+    /// The CLI is missing and was not installed.
+    NoTool,
+    /// The sign-in window closed, or ran out of time, with no sign-in.
+    Unfinished,
+}
 
+/// Run its login, and wait until it is signed in.
+async fn connect(p: &'static AiProvider, dirs: fn() -> Vec<PathBuf>) -> Result<(), SignInError> {
+    let login = p.login.as_ref().ok_or(SignInError::NoTool)?;
+    let console = |command: &str| {
+        open_console(p.name, command, &dirs()).map_err(|e| {
+            crate::diagnostics::note("sign in", "error", &e);
+            SignInError::NoTool
+        })
+    };
+    let exe = which(login.exe, &dirs()).ok_or(SignInError::NoTool)?;
+    let path = credentials_path(p.id);
     let baseline = path.as_ref().and_then(modified);
-    let app = app.clone();
-    let provider = provider.to_string();
-    Ok(async move {
-        let started = std::time::Instant::now();
-        while started.elapsed() < LOGIN_WATCH {
-            tokio::time::sleep(Duration::from_secs(if path.is_some() { 2 } else { 4 })).await;
-            if let Some(path) = &path {
-                let now = modified(path);
-                if now.is_none() || now == baseline {
-                    continue;
-                }
-                let Some(creds) = read_json(path) else { continue };
-                if !cli_signed_in(&provider, &creds) {
-                    continue;
-                }
-            } else {
-                let id = provider.clone();
-                if !tokio::task::spawn_blocking(move || signed_in(&id, None)).await.unwrap_or(false) {
-                    continue;
-                }
+    let mut window = console(&login_command(login, &exe))?;
+    let started = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        // Read before the check: a sign-in that lands as the window closes still counts.
+        let over = !matches!(window.try_wait(), Ok(None)) || started.elapsed() >= LOGIN_WATCH;
+        // A CLI that stays open once signed in (Gemini) is known by its new credentials.
+        let fresh = path.as_ref().is_some_and(|f| modified(f) != baseline);
+        if over || fresh || path.is_none() {
+            let exe = exe.clone();
+            if tokio::task::spawn_blocking(move || signed_in(p, Some(&exe))).await.unwrap_or(false) {
+                return Ok(());
             }
-            enable_local_cli(&app);
-            super::api_poller::refresh(&app, &provider).await;
-            app.emit("account:connected", serde_json::to_value(status(&app, &provider)).unwrap_or_default());
-            return;
         }
-    })
+        if over {
+            return Err(SignInError::Unfinished);
+        }
+    }
+}
+
+/// Connect a provider through its official CLI: `account:connected` (and a refresh of the
+/// provider) once signed in, else `signin:failed`. Spawn it on a Tokio runtime.
+pub async fn sign_in(app: HostRef, provider: &'static str) {
+    let Some((p, login)) = ai(provider).and_then(|p| Some((p, p.login.as_ref()?))) else { return };
+    match connect(p, search_dirs).await {
+        Ok(()) => {
+            enable_local_cli(&app);
+            super::api_poller::refresh(&app, provider).await;
+            app.emit("account:connected", serde_json::to_value(status(&app, provider)).unwrap_or_default());
+        }
+        Err(why) => app.emit("signin:failed", json!({ "id": p.id, "name": p.name, "why": why, "page": login.page })),
+    }
 }
 
 /// Signing in through a CLI implies reading its credentials.
@@ -572,19 +661,117 @@ mod tests {
         assert!(!cli_signed_in("grok", &json!({ "access_token": "a" })));
     }
 
+    fn login(id: &str) -> &'static Login {
+        ai(id).unwrap().login.as_ref().unwrap()
+    }
+
+    /// A new empty folder for one test.
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lucent signin {name} {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn login_commands_use_the_official_clis() {
-        let exe = PathBuf::from(r"C:\Users\me\.local\bin\claude.exe");
-        assert_eq!(login_command("claude", Some(&exe), false).unwrap(), r#""C:\Users\me\.local\bin\claude.exe" auth login"#);
-        assert_eq!(login_command("chatgpt", None, true).unwrap(), "npx -y @openai/codex login");
-        assert_eq!(login_command("gemini", None, true).unwrap(), "npx -y @google/gemini-cli");
-        assert!(login_command("chatgpt", None, false).is_none());
-        assert!(login_command("stripe", None, true).is_none());
-        // agy has no npm package: installed CLI only. Key-only providers have no sign-in.
-        let agy = PathBuf::from(r"C:\Users\me\AppData\Local\agy\bin\agy.exe");
-        assert_eq!(login_command("antigravity", Some(&agy), false).unwrap(), r#""C:\Users\me\AppData\Local\agy\bin\agy.exe" login"#);
-        assert!(login_command("antigravity", None, true).is_none());
-        assert!(login_command("glm", None, true).is_none());
+        let exe = Path::new(r"C:\Users\me\.local\bin\claude.exe");
+        assert_eq!(login_command(login("claude"), exe), r#""C:\Users\me\.local\bin\claude.exe" auth login"#);
+        assert_eq!(login_command(login("gemini"), Path::new("gemini.cmd")), r#""gemini.cmd""#);
+        assert!(["grok", "deepseek", "glm"].iter().all(|id| ai(id).unwrap().login.is_none()), "key-only providers");
+    }
+
+    #[test]
+    fn the_installers_folders_are_searched_outside_the_path() {
+        let dirs = search_dirs();
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+        for d in [home().unwrap().join(r".local\bin"), local.join(r"agy\bin"), local.join(r"Microsoft\WinGet\Links")] {
+            assert!(dirs.iter().any(|x| x.to_string_lossy().trim_end_matches('\\').eq_ignore_ascii_case(&d.to_string_lossy())), "{}", d.display());
+        }
+        assert!(registry_path(HKEY_LOCAL_MACHINE, w!(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")).is_some_and(|p| p.to_string_lossy().to_lowercase().contains("system32")));
+        assert!(!path_of(&dirs).is_empty());
+    }
+
+    /// Stand-in CLI kept in a keyring-like way: `login` signs in, `login --status` tells.
+    const FAKE_AGY: &str = "@echo off\r\nif \"%2\"==\"--status\" (if exist \"%~dp0signed\" (exit /b 0) else (exit /b 1))\r\necho x>\"%~dp0signed\"\r\nexit /b 0\r\n";
+
+    static FAKE: AiProvider = AiProvider {
+        id: "fake",
+        name: "Fake",
+        login: Some(Login {
+            exe: &["agy.exe", "agy.cmd"],
+            args: "login",
+            status: Some(&["login", "--status"]),
+            page: "",
+            creds: Creds::Keyring,
+            detail: None,
+        }),
+        manual_secrets: &[],
+        usage: Usage::Builtin,
+    };
+
+    fn wait<T>(f: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(f)
+    }
+
+    fn dirs_absent() -> Vec<PathBuf> {
+        vec![std::env::temp_dir().join(format!("lucent signin absent {}", std::process::id()))]
+    }
+
+    fn dirs_unfinished() -> Vec<PathBuf> {
+        vec![std::env::temp_dir().join(format!("lucent signin unfinished {}", std::process::id()))]
+    }
+
+    fn dirs_present() -> Vec<PathBuf> {
+        vec![std::env::temp_dir().join(format!("lucent signin present {}", std::process::id()))]
+    }
+
+    #[test]
+    fn no_cli_and_no_installer_says_so_at_once() {
+        temp("absent");
+        for id in ["claude", "chatgpt", "gemini", "antigravity"] {
+            assert_eq!(wait(connect(ai(id).unwrap(), dirs_absent)), Err(SignInError::NoTool), "{id}");
+        }
+        let _ = std::fs::remove_dir_all(&dirs_absent()[0]);
+    }
+
+    #[test]
+    fn an_existing_cli_signs_in_and_reports_ok() {
+        let dir = temp("present");
+        std::fs::write(dir.join("agy.cmd"), FAKE_AGY).unwrap();
+        assert_eq!(wait(connect(&FAKE, dirs_present)), Ok(()));
+        assert!(dir.join("signed").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_login_window_closed_early_is_told() {
+        let dir = temp("unfinished");
+        std::fs::write(dir.join("agy.cmd"), "@if \"%2\"==\"--status\" exit /b 1\r\n@exit /b 0\r\n").unwrap();
+        assert_eq!(wait(connect(&FAKE, dirs_unfinished)), Err(SignInError::Unfinished));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "reads this PC: run it with a bare PATH to see what is still found"]
+    fn live_cli_lookup() {
+        for p in AI_PROVIDERS.iter().filter(|p| p.login.is_some()) {
+            println!("{}: ready={}", p.id, cli_ready(p.id));
+        }
+    }
+
+    #[test]
+    fn minimax_is_a_key_provider_with_regional_endpoints() {
+        let p = ai("minimax").expect("MiniMax provider");
+        assert_eq!((p.name, p.manual_secrets), ("MiniMax", &["minimax_api_key"][..]));
+        assert!(p.login.is_none());
+        assert_eq!(minimax_base("cn"), "https://api.minimaxi.com");
+        assert_eq!(minimax_base("global"), "https://api.minimax.io");
+        assert_eq!(minimax_base("GLOBAL"), "https://api.minimax.io");
+        assert_eq!(minimax_base(""), "https://api.minimaxi.com");
+        assert!(minimax_error(1016).contains("invalid or expired"));
+        assert!(minimax_error(1003).contains("region"));
+        assert!(minimax_error(4321).contains("4321"));
     }
 
     #[test]

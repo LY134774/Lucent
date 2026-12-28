@@ -1,15 +1,14 @@
-//! Commands said in plain words, in Lucent's 14 languages and with spelling mistakes: « monte un peu le son »,
+//! Commands said in plain words, in Lucent's 16 languages and with spelling mistakes: « monte un peu le son »,
 //! « etein le blutooth », « make the screen brighter », « 音量を上げて ». Pure: text in, `Say` rows out; no network, no AI.
 //!
 //! Each word becomes a concept (`W`) through `VOC`, the closest spelling winning (`near`); a few set phrases come
 //! first. A command is then a combination of concepts, so the order of the words does not matter. Words nobody knows
 //! count against it: « dark souls » is not dark mode.
-//
-// shortcut: row titles are French for `Lang::Fr` and English for every other language, like answer.rs.
 
 use std::cell::RefCell;
 use std::sync::OnceLock;
 
+use lucent_core::i18n::{Lang, Text, bi, tr, ui};
 use lucent_core::win32::app_search::{fold, near};
 use lucent_core::win32::media_smtc::MediaCommand;
 use lucent_core::win32::power::PowerAction;
@@ -345,64 +344,66 @@ fn parse(q: &str) -> Said {
 
 /// The rows for a query: its commands, then a web search it asks for. The menus ask on every frame: the last answer is
 /// kept.
-pub fn rows(q: &str, fr: bool) -> Vec<Say> {
-    thread_local!(static LAST: RefCell<(String, bool, Vec<Say>)> = const { RefCell::new((String::new(), false, Vec::new())) });
+pub fn rows(q: &str, lang: Lang) -> Vec<Say> {
+    thread_local!(static LAST: RefCell<(String, Lang, Vec<Say>)> = const { RefCell::new((String::new(), Lang::Fr, Vec::new())) });
     LAST.with_borrow_mut(|last| {
-        if last.0 != q || last.1 != fr {
-            *last = (q.to_string(), fr, says(q, fr).into_iter().chain(web(q, fr)).collect());
+        if last.0 != q || last.1 != lang {
+            *last = (q.to_string(), lang, says(q, lang).into_iter().chain(web(q, lang)).collect());
         }
         last.2.clone()
     })
 }
 
 /// The commands the text says (none most of the time: an app or file name).
-fn says(q: &str, fr: bool) -> Vec<Say> {
+fn says(q: &str, lang: Lang) -> Vec<Say> {
     let s = parse(q);
     // « n'éteins pas le PC » does nothing. A lone known word must be the whole query; two allow two unknown words.
     if s.has.is_empty() || s.is(Not) || s.unknown > if s.has.len() >= 2 { 2 } else { 0 } {
         return Vec::new();
     }
-    let l = |f: &str, e: &str| if fr { f.to_string() } else { e.to_string() };
+    let l = |f: &'static str, e: &'static str| bi(lang, f, e).to_string();
+    let k = |key: &'static str| ui(lang, key).to_string();
+    let colon = if lang == Lang::Fr { " : " } else { ": " };
     let one = |title: String, act: Act| vec![Say { title, act, confirm: false }];
-    let state = |on: bool| l(if on { "activé" } else { "désactivé" }, if on { "on" } else { "off" });
-    let flag = |f: &str, e: &str, act: &dyn Fn(bool) -> Act| match s.on_off() {
-        Some(on) => one(format!("{} : {}", l(f, e), state(on)), act(on)),
-        None => [true, false].into_iter().flat_map(|on| one(format!("{} : {}", l(f, e), state(on)), act(on))).collect(),
+    let state = |on: bool| ui(lang, if on { "sysmenu.on" } else { "sysmenu.off" });
+    let flag = |label: &str, act: &dyn Fn(bool) -> Act| match s.on_off() {
+        Some(on) => one(format!("{label}{colon}{}", state(on)), act(on)),
+        None => [true, false].into_iter().flat_map(|on| one(format!("{label}{colon}{}", state(on)), act(on))).collect(),
     };
     let tweak = |id: &'static str| move |on: bool| Act::Tweak(Tweak::Flag(id, on));
 
     // Things that carry their own words first; the generic ones (screen, music, PC) last.
     if s.is(TaskMgr) {
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-        return one(l("Gestionnaire des tâches", "Task Manager"), Act::Launch(format!(r"{root}\System32\Taskmgr.exe")));
+        return one(k("winx.taskmgr"), Act::Launch(format!(r"{root}\System32\Taskmgr.exe")));
     }
     if s.is(Dnd) {
-        return flag("Ne pas déranger", "Do not disturb", &Act::Dnd);
+        return flag(ui(lang, "sysmenu.dnd"), &Act::Dnd);
     }
     if s.is(Mic) && s.any(&[On, Off, Mute, Unmute]) {
         let mute = s.any(&[Off, Mute]);
         return one(if mute { l("Couper le micro", "Mute the microphone") } else { l("Activer le micro", "Unmute the microphone") }, Act::MicMute(mute));
     }
     if s.is(Bluetooth) && s.on_off().is_some() {
-        return flag("Bluetooth", "Bluetooth", &|on| Act::Radio("bluetooth", on));
+        return flag(ui(lang, "sysmenu.bluetooth"), &|on| Act::Radio("bluetooth", on));
     }
     if s.is(Hotspot) && s.on_off().is_some() {
-        return flag("Point d'accès mobile", "Mobile hotspot", &Act::Hotspot);
+        return flag(ui(lang, "settings.toggleHotspot"), &Act::Hotspot);
     }
     if s.is(Wifi) && s.on_off().is_some() {
-        return flag("Wi-Fi", "Wi-Fi", &|on| Act::Radio("wifi", on));
+        return flag(ui(lang, "sysmenu.wifi"), &|on| Act::Radio("wifi", on));
     }
     if s.is(Lyrics) {
-        return flag("Afficher les paroles", "Show lyrics", &tweak("lyrics"));
+        return flag(ui(lang, "settings.showLyrics"), &tweak("lyrics"));
     }
     if s.is(Bulge) {
-        return flag("Bulle qui bat avec la musique", "Bulge beats with the music", &tweak("wave"));
+        return flag(ui(lang, "settings.soundWave"), &tweak("wave"));
     }
     if s.is(Game) && s.is(Mode) {
-        return flag("Mode jeu de Lucent", "Lucent game mode", &tweak("game"));
+        return flag(ui(lang, "settings.gameMode"), &tweak("game"));
     }
     if s.is(Saver) && s.any(&[On, Off, Mode]) {
-        return flag("Économiseur de batterie", "Battery saver", &Act::BatterySaver);
+        return flag(ui(lang, "battery.saver"), &Act::BatterySaver);
     }
     if s.is(Ram) && s.is(Clean) {
         return one(l("Libérer la mémoire", "Free up memory"), Act::ClearRam);
@@ -417,7 +418,7 @@ fn says(q: &str, fr: bool) -> Vec<Say> {
         // « un écran plus sombre »: the adjective gives the way.
         let level = if !s.is(Bright) && s.number.is_none() && s.any(&[Dark, Light]) { Some((if s.is(Dark) { -10 } else { 10 }, true)) } else { s.level() };
         let Some((v, step)) = level else { return Vec::new() };
-        let title = format!("{} : {}", l("Luminosité", "Brightness"), percent(v, step));
+        let title = format!("{}{colon}{}", ui(lang, "brightness.short"), percent(lang, v, step));
         return one(title, Act::BrightnessAll(v, step));
     }
     if s.any(&[Dark, Light]) && (s.any(&[Mode, Theme, On, Off, Set, Pc]) || s.has.len() == 1) {
@@ -426,7 +427,7 @@ fn says(q: &str, fr: bool) -> Vec<Say> {
     }
     if s.is(Desktop) && s.any(&[New, Next, Prev]) {
         return if s.is(New) {
-            one(l("Nouveau bureau", "New desktop"), Act::NewDesktop)
+            one(k("desktops.new"), Act::NewDesktop)
         } else if s.is(Next) {
             one(l("Bureau suivant", "Next desktop"), Act::DesktopStep(1))
         } else {
@@ -435,34 +436,34 @@ fn says(q: &str, fr: bool) -> Vec<Say> {
     }
     if s.is(Settings) {
         return match s.is(Dock) {
-            true => one(l("Paramètres de Lucent", "Lucent settings"), Act::LucentSettings),
-            false if s.only(&[Settings, Open, Show, Pc, Set]) => one(l("Paramètres Windows", "Windows settings"), Act::Open("ms-settings:".into())),
+            true => one(k("sysmenu.lucentSettings"), Act::LucentSettings),
+            false if s.only(&[Settings, Open, Show, Pc, Set]) => one(k("sysmenu.windowsSettings"), Act::Open("ms-settings:".into())),
             false => Vec::new(),
         };
     }
     if let Some(hex) = s.colour {
-        return if s.any(&[Colour, Dock, Set, Theme]) { one(l("Couleur d'accent", "Accent colour"), Act::Tweak(Tweak::Accent(hex.into()))) } else { Vec::new() };
+        return if s.any(&[Colour, Dock, Set, Theme]) { one(k("settings.accent"), Act::Tweak(Tweak::Accent(hex.into()))) } else { Vec::new() };
     }
     if s.is(Dock) {
         return if s.any(&[Small, Down, Less]) {
-            one(l("Taille du dock : petite", "Dock size: small"), Act::Tweak(Tweak::Size("compact")))
+            one(format!("{}{colon}{}", bi(lang, "Taille du dock", "Dock size"), ui(lang, "size.compact")), Act::Tweak(Tweak::Size("compact")))
         } else if s.any(&[Big, Up]) {
-            one(l("Taille du dock : grande", "Dock size: large"), Act::Tweak(Tweak::Size("large")))
+            one(format!("{}{colon}{}", bi(lang, "Taille du dock", "Dock size"), ui(lang, "size.large")), Act::Tweak(Tweak::Size("large")))
         } else if s.any(&[Hide, Show]) {
             let hide = s.is(Hide);
-            one(format!("{} : {}", l("Masquer automatiquement le dock", "Auto-hide the dock"), state(hide)), Act::Tweak(Tweak::Flag("autohide", hide)))
+            one(format!("{}{colon}{}", ui(lang, "settings.autoHideDock"), state(hide)), Act::Tweak(Tweak::Flag("autohide", hide)))
         } else {
             Vec::new()
         };
     }
-    for (w, f, e, target) in [
-        (Downloads, "Téléchargements", "Downloads", "downloads"),
-        (Documents, "Documents", "Documents", "documents"),
-        (Pictures, "Images", "Pictures", "pictures"),
-        (Trash, "Corbeille", "Recycle Bin", "recycle-bin"),
+    for (w, label, target) in [
+        (Downloads, ui(lang, "folders.downloads"), "downloads"),
+        (Documents, tr(lang, Text::Documents), "documents"),
+        (Pictures, tr(lang, Text::Pictures), "pictures"),
+        (Trash, ui(lang, "folders.recycle"), "recycle-bin"),
     ] {
         if s.is(w) && s.only(&[w, Folder, Open, Play, On, Show]) {
-            return one(format!("{} {}", l("Ouvrir", "Open"), l(f, e)), Act::OpenTarget(target.into()));
+            return one(format!("{} {label}", bi(lang, "Ouvrir", "Open")), Act::OpenTarget(target.into()));
         }
     }
     // Sound: a track's own controls win over the volume (« coupe la musique »).
@@ -471,11 +472,11 @@ fn says(q: &str, fr: bool) -> Vec<Say> {
             return Vec::new();
         }
         if let Some((v, step)) = s.level() {
-            return one(format!("Volume : {}", percent(v, step)), if step { Act::VolumeStep(v) } else { Act::Volume(v as u32) });
+            return one(format!("{}{colon}{}", ui(lang, "volume.title"), percent(lang, v, step)), if step { Act::VolumeStep(v) } else { Act::Volume(v as u32) });
         }
         return match (s.any(&[Mute, Off, Close]), s.any(&[Unmute, On])) {
-            (_, true) => one(l("Réactiver le son", "Unmute"), Act::Mute(false)),
-            (true, _) => one(l("Couper le son", "Mute"), Act::Mute(true)),
+            (_, true) => one(k("volume.unmute"), Act::Mute(false)),
+            (true, _) => one(k("volume.mute"), Act::Mute(true)),
             _ => Vec::new(),
         };
     }
@@ -493,24 +494,70 @@ fn says(q: &str, fr: bool) -> Vec<Say> {
         };
         return one(l(f, e), Act::Media(c));
     }
-    let power = |f: &str, e: &str, a: PowerAction| vec![Say { title: l(f, e), confirm: matches!(a, PowerAction::Restart | PowerAction::Shutdown), act: Act::Power(a) }];
+    let power = |key: &'static str, a: PowerAction| vec![Say { title: k(key), confirm: matches!(a, PowerAction::Restart | PowerAction::Shutdown), act: Act::Power(a) }];
     if s.is(Restart) && s.only(&[Restart, Pc, Set, On, Open]) {
-        return power("Redémarrer", "Restart", PowerAction::Restart);
+        return power("sysmenu.restart", PowerAction::Restart);
     }
     if s.is(Lock) && s.only(&[Lock, Pc, Session, Screen, Set]) {
-        return power("Verrouiller", "Lock", PowerAction::Lock);
+        return power("sysmenu.lock", PowerAction::Lock);
     }
     if s.is(Sleep) && s.only(&[Sleep, Pc, Set, Mode]) {
-        return power("Mettre en veille", "Sleep", PowerAction::Sleep);
+        return power("sysmenu.sleep", PowerAction::Sleep);
     }
     if s.only(&[Shutdown, Off, Close, Pc, Set]) && (s.is(Shutdown) || s.is(Pc) && s.any(&[Off, Close])) {
-        return power("Éteindre", "Shut down", PowerAction::Shutdown);
+        return power("sysmenu.shutdown", PowerAction::Shutdown);
     }
     Vec::new()
 }
 
-fn percent(v: i32, step: bool) -> String {
-    if step { format!("{v:+} %") } else { format!("{v} %") }
+/// What an order is about: the sentence without its verbs and small words. « put the bar on the left » -> « bar left ».
+pub fn topic(q: &str) -> String {
+    const SMALL: &str = "when i im my me you your she he they it its that this so please pls can could would will should dont do not use using using want need like just now one quand je tu il elle ne pas utilise ca cela stp svp plus";
+    let keep = |t: &String| {
+        let c = concepts(t, false);
+        !SMALL.split(' ').any(|s| s == t) && (c.is_empty() || !c.iter().all(|w| matches!(w, On | Off | Set | Open | Close | Not | Filler)))
+    };
+    // « the sound effect of Lucent Obsidian » is about the sound; alone, « effect » or « obsidian » still name a row.
+    const VAGUE: &str = "lucent obsidian effect effects effet effets efecto efectos effekt effekte setting settings option options feature app reglage reglages parametre parametres";
+    let mut words: Vec<String> = tokens(q).into_iter().map(|t| if matches!(t.as_str(), "son" | "sonore" | "sonores") { "sons".into() } else { t }).filter(keep).collect();
+    let vague = |w: &String| VAGUE.split(' ').any(|v| v == w);
+    if !words.iter().all(vague) {
+        words.retain(|w| !vague(w));
+    }
+    words.join(" ")
+}
+
+/// Is this sentence an order (« turn on… », « mets… »), and does it say on or off? None: a question or plain talk.
+pub fn order(q: &str) -> Option<Option<bool>> {
+    const ASKS: &str = "what why who whom whose when where which how quoi quel quelle quels quelles pourquoi qui quand ou comment combien que quien cuando donde como cual was warum wer wann wo wie welche cosa perche chi quando dove come";
+    let first = tokens(q).into_iter().next()?;
+    if ASKS.split(' ').any(|a| a == first) {
+        return None;
+    }
+    let s = parse(q);
+    let adds = tokens(q).iter().any(|t| matches!(t.as_str(), "add" | "ajoute" | "ajouter"));
+    let uses = adds || matches!(first.as_str(), "use" | "utilise" | "utiliser" | "usa" | "verwende" | "gebruik");
+    if !uses && !s.any(&[Up, Down, More, Less, On, Off, Open, Close, Show, Hide, Set, Max, Min, Big, Small, Not, Lock]) {
+        return None;
+    }
+    // « on the left » is a place, « turn on the sound » and « the sound on » are orders.
+    let t = tokens(q);
+    let place = t.iter().enumerate().all(|(i, w)| if w == "on" { i + 1 < t.len() && !(i > 0 && matches!(t[i - 1].as_str(), "turn" | "switch" | "put")) } else { !concepts(w, false).contains(&On) });
+    Some(match (s.is(On) && !place, s.is(Off)) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    })
+}
+
+/// The number said, if any.
+pub fn number(q: &str) -> Option<f64> {
+    parse(q).number.map(|(n, _)| n as f64)
+}
+
+fn percent(lang: Lang, v: i32, step: bool) -> String {
+    let sp = if lang == Lang::Fr { " " } else { "" };
+    if step { format!("{v:+}{sp}%") } else { format!("{v}{sp}%") }
 }
 
 /// What an « open … » / « find … » sentence is about (« ouvre moi spotify stp » -> spotify), as typed, and whether it
@@ -574,7 +621,7 @@ fn find_subject(q: &str) -> Option<(String, bool)> {
 }
 
 /// « cherche recette de crêpes sur youtube »: the page to open and its title.
-fn web(q: &str, fr: bool) -> Option<Say> {
+fn web(q: &str, lang: Lang) -> Option<Say> {
     let (what, true) = subject(q)? else { return None };
     let words: Vec<&str> = what.split_whitespace().collect();
     let tube = words.iter().any(|w| near(&norm(w), "youtube").is_some());
@@ -594,8 +641,8 @@ fn web(q: &str, fr: bool) -> Option<Say> {
     if what.is_empty() {
         return None;
     }
-    let (site, url) = if tube { ("YouTube", "https://www.youtube.com/results?search_query=") } else { (if fr { "le web" } else { "the web" }, "https://www.bing.com/search?q=") };
-    let title = if fr { format!("Chercher « {what} » sur {site}") } else { format!("Search {site} for {what}") };
+    let (site, url) = if tube { ("YouTube", "https://www.youtube.com/results?search_query=") } else { (bi(lang, "le web", "the web"), "https://www.bing.com/search?q=") };
+    let title = bi(lang, "Chercher « {what} » sur {site}", "Search {site} for {what}").replace("{site}", site).replace("{what}", &what);
     Some(Say { title, act: Act::Open(format!("{url}{}", super::search::encode(&what))), confirm: false })
 }
 
@@ -604,7 +651,7 @@ mod tests {
     use super::*;
 
     fn act(q: &str) -> Option<Act> {
-        says(q, true).into_iter().next().map(|s| s.act)
+        says(q, Lang::Fr).into_iter().next().map(|s| s.act)
     }
 
     fn all(want: Act, qs: &[&str]) {
@@ -651,7 +698,8 @@ mod tests {
         all(Act::Power(PowerAction::Restart), &["redemarre le pc", "redemare lordinateur", "restart", "reinicia el pc", "перезагрузи компьютер", "再起動"]);
         all(Act::Power(PowerAction::Sleep), &["mets le pc en veille", "go to sleep"]);
         all(Act::Power(PowerAction::Lock), &["verouille le pc", "lock my computer", "sperre den bildschirm"]);
-        assert!(says("éteins le pc", true)[0].confirm && says("restart", true)[0].confirm);
+        assert!(says("éteins le pc", Lang::Fr)[0].confirm && says("restart", Lang::En)[0].confirm);
+        assert_eq!(says("темный режим", Lang::Ru)[0].title, "Тёмный режим");
         all(Act::OpenTarget("downloads".into()), &["ouvre mes telechargement", "open downloads", "dossier téléchargements"]);
         all(Act::Open("ms-screenclip:".into()), &["capture d'écran", "fais une capture decran", "take a screenshot"]);
         all(Act::ClearRam, &["vide la ram", "libère la mémoire", "free up memory"]);
@@ -675,8 +723,8 @@ mod tests {
         assert_eq!(s("ouvre cv.pdf").as_deref(), Some("cv.pdf"));
         assert_eq!(s("spotify"), None);
         assert_eq!(s("ouvre"), None);
-        let w = web("cherche recette de crepes sur youtube", true).unwrap();
+        let w = web("cherche recette de crepes sur youtube", Lang::Fr).unwrap();
         assert_eq!(w.act, Act::Open("https://www.youtube.com/results?search_query=recette%20de%20crepes".into()));
-        assert!(web("ouvre spotify", true).is_none());
+        assert!(web("ouvre spotify", Lang::Fr).is_none());
     }
 }

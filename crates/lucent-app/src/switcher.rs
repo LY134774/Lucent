@@ -2,6 +2,7 @@
 //! live DWM preview), most recently used first. `win_key` takes the keys and calls in here; nothing is ever activated
 //! before the switch itself, so the window in front keeps the keyboard and Escape leaves everything as it was.
 
+use lucent_core::win32::sfx::{self, Sfx};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -35,6 +36,8 @@ const HEAD: f32 = 28.0;
 const THUMB: (f32, f32) = (248.0, 148.0);
 /// A quick Alt+Tab switches without showing anything.
 const DELAY: Duration = Duration::from_millis(70);
+/// How far (px) the pointer goes before it takes the selection from the keys.
+const HOVER_PX: i32 = 8;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Win {
@@ -159,6 +162,11 @@ impl Grid {
     }
 }
 
+/// The pointer really moved (a hand resting on the mouse trembles by a few px): then it takes the selection from the keys.
+fn moved_away(from: Option<(i32, i32)>, now: Option<(i32, i32)>) -> bool {
+    now.is_some_and(|n| from.is_none_or(|f| (n.0 - f.0).abs().max((n.1 - f.1).abs()) > HOVER_PX))
+}
+
 /// The close cross of a cell: top-left, over its app icon (top-right in right-to-left).
 fn cross_box(c: [f32; 4], rtl: bool) -> [f32; 4] {
     let cy = c[1] + PAD + HEAD / 2.0 - 4.0;
@@ -182,7 +190,8 @@ pub struct Switcher {
     /// When the card shows, then when to check that Alt is still held.
     pub due: Option<Instant>,
     released: bool,
-    /// Where the pointer rested when it opened: it selects only once it moves.
+    /// Where the pointer was when it opened or a key last moved the selection: it selects only once it moves away from
+    /// there.
     cursor: Option<(i32, i32)>,
 }
 
@@ -206,14 +215,15 @@ impl Switcher {
         let (mut dpi, mut y) = (96u32, 96u32);
         let _ = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut y) };
         let s = dpi as f64 / 96.0;
-        let (w, h) = ((work.right - work.left) as f64 / s, (work.bottom - work.top) as f64 / s);
+        let squeeze = lucent_core::win32::stretch::over(&work);
+        let (w, h) = ((work.right - work.left) as f64 / (s * squeeze), (work.bottom - work.top) as f64 / s);
         self.grid = Grid::new(wins.len(), (w as f32 * 0.9, h as f32 * 0.86));
         wins.truncate(self.grid.cols * self.grid.rows);
         self.sel = first(&wins, back);
         self.wins = wins;
         self.panel.scale = s;
         self.panel.card = self.grid.size();
-        self.panel.place(centred(work, self.panel.card, s));
+        self.panel.place(centred(work, self.panel.card, (s * squeeze, s)));
         self.cursor = overlay::cursor();
         self.open = true;
         self.released = false;
@@ -223,12 +233,16 @@ impl Switcher {
 
     pub fn close(&mut self) {
         if self.panel.shown {
-            let _ = window_previews::show_live(self.panel.hwnd.0 as isize, self.panel.scale, Vec::new());
+            let _ = window_previews::show_live(self.panel.hwnd.0 as isize, (self.panel.sx(), self.panel.scale), Vec::new());
         }
         self.panel.hide();
         self.open = false;
         self.due = None;
         closed();
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
     }
 
     /// The window to switch to; None when nothing changes.
@@ -240,7 +254,9 @@ impl Switcher {
 
     pub fn step(&mut self, by: isize) {
         if self.open {
+            sfx::play(Sfx::Step);
             self.sel = (self.sel as isize + by).rem_euclid(self.wins.len() as isize) as usize;
+            self.cursor = overlay::cursor();
             self.panel.redraw();
         }
     }
@@ -266,7 +282,7 @@ impl Switcher {
         overlay::show_no_activate(self.panel.hwnd);
         let (card, n) = (self.panel.card_rect(), self.wins.len());
         let items = (0..n).filter(|i| !self.wins[*i].minimized).map(|i| (self.wins[i].hwnd, thumb_box(self.grid.cell_rect(card, i, n, self.rtl)).map(f64::from))).collect();
-        if let Err(e) = window_previews::show_live(self.panel.hwnd.0 as isize, self.panel.scale, items) {
+        if let Err(e) = window_previews::show_live(self.panel.hwnd.0 as isize, (self.panel.sx(), self.panel.scale), items) {
             eprintln!("lucent-obsidian: switcher previews: {e}");
         }
         self.panel.redraw();
@@ -287,8 +303,10 @@ impl Switcher {
         let hit = (0..n).find(|&i| inside(self.grid.cell_rect(card, i, n, self.rtl), self.panel.input.cursor));
         match event {
             WindowEvent::CursorMoved { .. } => {
-                if let Some(i) = hit.filter(|i| hover && overlay::cursor() != self.cursor && *i != self.sel) {
+                if let Some(i) = hit.filter(|i| hover && moved_away(self.cursor, overlay::cursor()) && *i != self.sel) {
                     self.sel = i;
+                    // The mouse leads now: no threshold from one window to the next.
+                    self.cursor = None;
                     self.panel.redraw();
                 }
                 None
@@ -363,8 +381,8 @@ impl Drop for Switcher {
     }
 }
 
-fn centred(work: RECT, card: (f32, f32), s: f64) -> (i32, i32) {
-    let (w, h) = ((card.0 as f64 * s) as i32, (card.1 as f64 * s) as i32);
+fn centred(work: RECT, card: (f32, f32), s: (f64, f64)) -> (i32, i32) {
+    let (w, h) = ((card.0 as f64 * s.0) as i32, (card.1 as f64 * s.1) as i32);
     ((work.left + work.right - w) / 2, (work.top + work.bottom - h) / 2)
 }
 
@@ -402,6 +420,14 @@ mod tests {
         let g = Grid { cols: 3, rows: 2, cell: (100.0, 80.0) };
         assert_eq!(g.cell_rect([0.0; 4], 3, 4, false)[0], EDGE + 100.0 + GAP);
         assert!(g.cell_rect([0.0; 4], 0, 4, true)[0] > g.cell_rect([0.0; 4], 1, 4, true)[0]);
+    }
+
+    #[test]
+    fn a_trembling_pointer_leaves_the_selection_to_the_keys() {
+        assert!(!moved_away(Some((100, 100)), Some((100, 100))));
+        assert!(!moved_away(Some((100, 100)), Some((104, 97))));
+        assert!(moved_away(Some((100, 100)), Some((100, 120))));
+        assert!(moved_away(None, Some((1, 1))) && !moved_away(None, None));
     }
 
     #[test]

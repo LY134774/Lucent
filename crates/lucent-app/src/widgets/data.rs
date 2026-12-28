@@ -3,6 +3,8 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use lucent_core::providers::lyrics::Line;
+use serde::Deserialize;
 use serde_json::Value;
 
 /// Telemetry samples kept (the system monitor's last minute).
@@ -14,6 +16,8 @@ static NULL: Value = Value::Null;
 pub struct Data {
     values: HashMap<String, Value>,
     pub telemetry: VecDeque<Value>,
+    /// The last `lyrics` answer: its track (`lyrics_key`) and lines. Read at every frame while a line lights up.
+    lyrics: Option<(String, Vec<Line>)>,
 }
 
 impl Data {
@@ -27,6 +31,14 @@ impl Data {
                 self.telemetry.push_back(v);
                 true
             }
+            "lyrics" => {
+                let lines = v.get("lines").and_then(|l| Vec::deserialize(l).ok()).unwrap_or_default();
+                let old = self.lyrics.replace((text(&v, "key").to_string(), lines));
+                old != self.lyrics
+            }
+            _ if topic.starts_with("tray:icon:") && v.is_null() => self.values.remove(topic).is_some(),
+            // Several conversations can wait for their reply at once: none may cover another.
+            "chat:reply" => self.put(format!("chat:reply:{}", v["id"]), v),
             "provider:update" => {
                 let Some(id) = v.get("id").and_then(Value::as_str).map(str::to_string) else { return false };
                 self.put(format!("provider:{id}"), v)
@@ -54,6 +66,11 @@ impl Data {
 
     pub fn get(&self, topic: &str) -> &Value {
         self.values.get(topic).unwrap_or(&NULL)
+    }
+
+    /// The lyrics of the track `key`, once its answer came (no lines: it has none).
+    pub fn lyrics(&self, key: &str) -> Option<&[Line]> {
+        self.lyrics.as_ref().filter(|l| l.0 == key).map(|l| l.1.as_slice())
     }
 
     pub fn sample(&self) -> Option<&Value> {

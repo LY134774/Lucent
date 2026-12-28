@@ -2,9 +2,17 @@
 
 pub mod accounts;
 pub mod api_poller;
+pub mod chat;
 pub mod ical_parser;
+pub mod local_ai;
+mod lyric_sources;
 pub mod lyrics;
 pub mod prayer_times;
+pub mod clip;
+pub mod mood;
+pub mod queue;
+pub mod trends;
 pub mod rates;
+pub mod site_icon;
 pub mod spotifast;
 pub mod sun;

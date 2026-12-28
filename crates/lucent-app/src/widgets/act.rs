@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use lucent_core::dock_sounds::{Action as DockSound, Voice};
 use lucent_core::host::HostRef;
-use lucent_core::providers::{api_poller, prayer_times};
+use lucent_core::providers::{api_poller, prayer_times, site_icon};
 use lucent_core::storage::{media, secrets, shelf};
 use lucent_core::win32::file_drag::Dropped;
 use lucent_core::win32::games;
@@ -64,6 +64,16 @@ pub enum Act {
     TrayMenu(String, String, bool, bool),
     /// Not run: the dock opens its glass menu with the power choices, at the cursor.
     PowerMenu,
+    /// A Start menu quick tile slot gets this switch ("" empties it).
+    StartTile(usize, String),
+    /// A website tile has no icon yet: fetch it from the site (`siteicon` once saved, so the tile is drawn again).
+    SiteIcon(String),
+    /// « Open a folder » tile: Windows' folder dialog (title), the pick goes into this slot.
+    PickStartFolder(usize, String),
+    /// Edit mode's « Reset layout ».
+    StartReset,
+    /// Two Start menu tiles (or footer icons, `true`) trade places.
+    StartSwap(bool, &'static str, &'static str),
     /// Windows' notification center: one gone, all gone.
     NoteDismiss(u32),
     NotesClear,
@@ -82,11 +92,37 @@ pub enum Act {
     OpenRecent(String),
     Desktop(usize),
     NewDesktop,
+    /// Windows' Task View, to drag a window to another desktop.
+    TaskView,
     MicMute(bool),
     /// Refetch one provider now.
     Refresh(String),
-    /// Open an AI provider's official CLI sign-in and watch for its credentials (`accounts::start_login`).
+    /// A provider's « Set up » tile: open Settings on the row that configures it (answered as `open:setup`).
+    Setup(String),
+    /// Replace the administrator key helper set up by an older Lucent (answered as `admin:update`).
+    UpdateAdminKeys,
+    /// Open an AI provider's official CLI sign-in and watch for its credentials (`accounts::sign_in`).
     SignIn(&'static str),
+    /// AI chat: which AIs can answer, the models downloaded through Ollama included as `local:<name>` (answered as
+    /// `chat:ais`, a list of ids).
+    ChatAis,
+    /// AI chat: one reply (request id, AI id, the conversation as `(who, text)`), answered as `chat:reply`
+    /// `{ id, who, text }` or `{ id, who, error }`. Last: the effort level (`chat::effort`).
+    Chat(u64, String, Vec<(String, String)>, Option<&'static str>),
+    /// The AI chat's effort level (`Settings::chat_effort`).
+    ChatEffort(&'static str),
+    /// The same to a local model, which may change Lucent's settings: answered as `chat:set` `{ id, who, changes: [{ row,
+    /// value }] }` if it asks for some (main.rs makes them), else like `Chat`. The changes the last message may ask for, and
+    /// whether it surely does (small models); every setting (`ask::catalog`, big models); the effort level.
+    ChatLocal(u64, String, Vec<(String, String)>, Vec<crate::settings::ask::Change>, bool, String, Option<&'static str>),
+    /// Take back the last change (answered as `settings:undo`).
+    UndoSettings,
+    /// Settings › AI Chat, local models (`providers::local_ai`): every one answers `local-ai` with the whole status.
+    LocalStatus,
+    LocalInstall,
+    LocalStart,
+    LocalPull(String),
+    LocalDelete(String),
     ClearRam,
     Power(PowerAction),
     /// Windows' battery saver on / off.
@@ -154,6 +190,8 @@ pub enum Act {
     Flag(&'static str, bool),
     /// Join a Wi-Fi network with its saved profile (or an open one).
     WifiConnect(String),
+    /// Leave the connected Wi-Fi network.
+    WifiDisconnect,
     /// Prayer bells (`prayer.alerts`) and the reminder lead time, saved to the settings.
     PrayerAlerts(Vec<String>),
     PrayerReminder(u32),
@@ -161,6 +199,8 @@ pub enum Act {
     PrayerPlace(PrayerPlace),
     /// Bring Liner forward, or start it.
     OpenLiner,
+    /// The full-screen player, opened or closed (`stage`).
+    Stage,
     /// Read a note; answered as the topic `note:<id>` (a string).
     LoadNote(String),
     /// Every indexed app, A to Z (`apps:all`, the Start menu list).
@@ -177,6 +217,9 @@ pub enum Act {
     /// Profiles: an operation (main.rs), or a read into the data key `profiles` ({ active, names }).
     Profile(ProfileOp),
     LoadProfiles,
+    /// Run a Start menu mode (its id), and the one marked for startup.
+    RunMode(u64),
+    StartupMode,
     /// Lucent's own settings (the Step 4 hook; main.rs runs it).
     LucentSettings,
     /// A card on the toast overlay (main.rs shows it).
@@ -200,8 +243,18 @@ pub enum Act {
     FloatCopy(String),
     /// The desktop widgets menu: show or remove this widget's desktop card (answered as `desk:toggle`).
     DeskWidget(String),
+    /// « Paramètres du widget »: (instance, key, value) saved in `widget_options`.
+    WidgetOption(String, &'static str, String),
     /// Image files dropped on the dock (outside the shelf): each one floats.
     FloatFiles(Vec<String>),
+    /// The Trending widget's list (answered as `trends`).
+    Trends,
+    /// Settings › Wallpaper: show this picture (`wallpaper::drawn_id` or a file) on one screen, or on every one.
+    WallpaperSet(String, Option<usize>),
+    /// Pick a picture (owner HWND, title), copied to the user's folder and shown on that screen.
+    WallpaperAdd(isize, String, Option<usize>),
+    /// Open the user's wallpaper folder.
+    WallpaperFolder,
     /// Refetch every configured provider (accounts, places or handles changed).
     RefreshAll,
     /// Settings › About: read the update manifest (answered as `update`).
@@ -222,14 +275,15 @@ fn value<T: Serialize>(v: &T) -> Value {
 fn poll_of(need: Need) -> Option<(&'static str, Option<Duration>)> {
     let s = Duration::from_secs;
     Some(match need {
-        // shortcut: re-listed every 5 s while wanted (the Tauri sentinel's WM_DEVICECHANGE push is not in the native
-        // dock yet); emitted only on change. Move to a device-notification window if this shows in CPU traces.
+        // Re-listed every 5 s while wanted as a backstop; WM_DEVICECHANGE also triggers an immediate refresh.
         Need::Usb => ("usb", Some(s(5))),
         // Fn keys and monitor buttons change it too: re-read now and then (the WebView tile: every 60 s).
         Need::Brightness => ("brightness", Some(s(60))),
         // The worker pushes only on change: the first state is read once.
         Need::Audio => ("audio:state", None),
         Need::Mic => ("mic", Some(s(1))),
+        Need::Wallpapers => ("wallpapers", None),
+        Need::BarColor => ("bar:color", Some(s(2))),
         Need::TopProcesses => ("top", Some(s(3))),
         Need::Details => ("details", Some(s(2))),
         Need::Desktops => ("desktops", Some(s(1))),
@@ -249,7 +303,7 @@ fn poll_of(need: Need) -> Option<(&'static str, Option<Duration>)> {
         Need::Clipboard => ("clipboard:changed", None),
         // Local maths from the weather location, which Settings can change.
         Need::Sun => ("sun", Some(s(15 * 60))),
-        Need::Telemetry | Need::Media | Need::Providers | Need::AppIndex => return None,
+        Need::Telemetry | Need::Media | Need::Providers | Need::Weather | Need::AppIndex => return None,
     })
 }
 
@@ -259,6 +313,8 @@ fn fetch(need: Need, host: &HostRef) -> Value {
         Need::Audio => value(&audio::latest()),
         Need::Brightness => value(&brightness::list()),
         Need::Mic => value(&microphone::state()),
+        Need::Wallpapers => wallpapers(),
+        Need::BarColor => value(&crate::follow::read(&host.settings().bar_follow)),
         Need::TopProcesses => value(&telemetry::top_processes(6)),
         Need::Details => value(&telemetry::details()),
         Need::Desktops => value(&desktops::list()),
@@ -300,6 +356,7 @@ fn fetch(need: Need, host: &HostRef) -> Value {
 enum Msg {
     Demand(Vec<Need>),
     Now(Need),
+    RefreshIfWanted(Need),
 }
 
 /// Reads the polled topics the dock wants, each at its own pace, and emits a topic only when its value changed.
@@ -320,6 +377,11 @@ impl Poller {
 
     pub fn now(&self, need: Need) {
         let _ = self.0.send(Msg::Now(need));
+    }
+
+    /// Refresh `need` immediately only if a visible widget currently demands it (push notifications).
+    pub fn refresh_if_wanted(&self, need: Need) {
+        let _ = self.0.send(Msg::RefreshIfWanted(need));
     }
 }
 
@@ -356,6 +418,12 @@ fn poll_loop(host: HostRef, rx: Receiver<Msg>) {
                     last.remove(topic);
                 }
                 read(n, &mut last);
+            }
+            Ok(Msg::RefreshIfWanted(n)) => {
+                if due.contains_key(&n) {
+                    read(n, &mut last);
+                    due.insert(n, poll_of(n).and_then(|(_, every)| every).map(|d| Instant::now() + d));
+                }
             }
             Err(RecvTimeoutError::Timeout) => {
                 let now = Instant::now();
@@ -412,8 +480,59 @@ fn slow(name: &str, f: impl FnOnce() + Send + 'static) {
     let _ = std::thread::Builder::new().name(format!("lucent-act-{name}")).spawn(f);
 }
 
-/// Lyrics already fetched this session, by `lyrics_key` (an empty list = LRCLIB has none).
-static LYRICS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Value>>> = std::sync::LazyLock::new(Default::default);
+/// What Settings › Wallpaper lists: the picture each screen shows, the user's folder, Windows' own.
+pub fn wallpapers() -> Value {
+    use lucent_core::win32::wallpaper;
+    let own = wallpaper::folder().map(|d| wallpaper::pictures(&d)).unwrap_or_default();
+    let screens = wallpaper::screens().unwrap_or_default();
+    let mut windows = wallpaper::pictures(&wallpaper::windows_folder());
+    // Windows keeps a 280 px preview of Spotlight among its wallpapers.
+    windows.retain(|p| image::image_dimensions(p).is_ok_and(|(w, _)| w >= 1280));
+    serde_json::json!({ "shown": screens.iter().map(|s| &s.picture).collect::<Vec<_>>(), "own": own, "windows": windows })
+}
+
+/// `src` on screen number `screen` (the bars' numbers, from 1), or on every screen, each at its own size.
+fn show_wallpaper(src: &str, screen: Option<usize>) -> Result<(), String> {
+    use lucent_core::win32::wallpaper;
+    let screens = wallpaper::screens()?;
+    for s in screens.iter().enumerate().filter(|(i, _)| screen.is_none_or(|n| n == i + 1)).map(|(_, s)| s) {
+        wallpaper::set(Some(&s.id), &crate::ui::wallpaper::file_for(src, s.size)?)?;
+    }
+    Ok(())
+}
+
+/// Lyrics already fetched this session, by `lyrics_key` and length. Never an empty list: a new song can come with the old
+/// one's length for a moment, or the services be slow, and it would stay without words until Lucent restarts.
+static LYRICS: std::sync::LazyLock<std::sync::Mutex<HashMap<(String, i64), Value>>> = std::sync::LazyLock::new(Default::default);
+
+/// A track's timed lines as JSON, fetched once per session.
+pub(crate) async fn track_lyrics(source: &str, artist: &str, title: &str, album: &str, dur_ms: i64, early: lucent_core::providers::lyrics::Early<'_>) -> Result<Value, String> {
+    let key = (lyrics_key(artist, title), dur_ms / 1000);
+    if let Some(lines) = LYRICS.lock().ok().and_then(|c| c.get(&key).cloned()) {
+        return Ok(lines);
+    }
+    let ask = || lucent_core::providers::lyrics::fetch_for(source, artist, title, album, dur_ms, early);
+    let lines = match ask().await {
+        Ok(lines) => lines,
+        // The services are now and then too busy to answer: a song is worth asking twice.
+        Err(_) => {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            ask().await?
+        }
+    };
+    let cacheable = !lines.is_empty();
+    let lines = value(&lines);
+    if cacheable {
+        if let Ok(mut c) = LYRICS.lock() {
+            // A small cache: the same tracks come back, the rest is cheap to ask again.
+            if c.len() >= 64 {
+                c.clear();
+            }
+            c.insert(key, lines.clone());
+        }
+    }
+    Ok(lines)
+}
 
 /// The track a `lyrics` answer belongs to.
 pub fn lyrics_key(artist: &str, title: &str) -> String {
@@ -432,7 +551,8 @@ fn games_app(host: &HostRef) -> app_search::AppHit {
 /// The apps, « Jeux » at its place.
 fn all_apps(host: &HostRef) -> Vec<app_search::AppHit> {
     let (mut all, own) = (app_search::all(), games_app(host));
-    let at = all.partition_point(|a| app_search::fold(&a.name) < app_search::fold(&own.name));
+    let key = app_search::sort_key(&own.name);
+    let at = all.partition_point(|a| app_search::sort_key(&a.name) < key);
     all.insert(at, own);
     all
 }
@@ -451,7 +571,7 @@ fn boost(host: &HostRef) {
 static FAILURES: OnceLock<HostRef> = OnceLock::new();
 
 /// A failed act: stderr and `act:failed` (a warning toast).
-fn report(what: &str, r: Result<(), String>) {
+pub(crate) fn report(what: &str, r: Result<(), String>) {
     if let Err(e) = r {
         eprintln!("lucent-obsidian: {what} failed: {e}");
         lucent_core::diagnostics::note(what, "error", &e);
@@ -463,7 +583,7 @@ fn report(what: &str, r: Result<(), String>) {
 
 /// Change one setting: re-read first (only this key changes, whatever the Tauri app saved meanwhile), save, and
 /// hand the result to the docks (`settings`).
-fn edit_settings(host: &HostRef, f: impl FnOnce(&mut lucent_core::storage::settings::Settings)) {
+pub(crate) fn edit_settings(host: &HostRef, f: impl FnOnce(&mut lucent_core::storage::settings::Settings)) {
     let mut s = lucent_core::storage::settings::Settings::load(host.db());
     f(&mut s);
     report("settings", s.save(host.db()));
@@ -524,7 +644,10 @@ fn start_image(host: &HostRef, owner: isize, title: &str) -> Result<(), String> 
     let Some((ext, bytes)) = pick_bytes(owner, title)? else { return Ok(()) };
     let old = lucent_core::storage::settings::Settings::load(host.db()).start_button_image_path;
     let name = media::save(&ext, &bytes, old.as_deref())?;
-    edit_settings(host, |s| s.start_button_image_path = Some(name));
+    edit_settings(host, |s| {
+        s.start_button_windows_logo = false;
+        s.start_button_image_path = Some(name);
+    });
     Ok(())
 }
 
@@ -568,10 +691,18 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
     let emit = |topic: &str, v: Value| host.emit(topic, v);
     match act {
         Act::DockSound(sound) => {
-            let settings = host.settings();
-            notify::dock_sound(settings.dock_sounds.voice(sound), settings.dock_sounds.playback_volume(sound));
+            lucent_core::win32::sfx::dock(sound);
         }
-        Act::PreviewDockTheme(cues) => notify::preview_dock_theme(cues),
+        Act::PreviewDockTheme(cues) => {
+            let settings = host.settings();
+            if settings.bar_sounds && settings.dock_sounds.volume > 0 {
+                if settings.dock_sounds.lucent_original {
+                    lucent_core::win32::sfx::preview_original();
+                } else {
+                    notify::preview_dock_theme(cues);
+                }
+            }
+        }
         // Audio and media answer through their own push events.
         Act::Volume(v) => report("volume", audio::set_volume(v).map(drop)),
         Act::VolumeStep(d) => report("volume", audio::step(d).map(drop)),
@@ -609,33 +740,13 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         Act::ClipClear => emit("clipboard:changed", value(&clipboard::clear())),
         Act::Lyrics(artist, title, album, dur_ms, source) => {
             let key = lyrics_key(&artist, &title);
-            if let Some(lines) = LYRICS.lock().ok().and_then(|c| c.get(&key).cloned()) {
-                emit("lyrics", serde_json::json!({ "key": key, "lines": lines }));
-                return;
-            }
             let host = host.clone();
             rt.spawn(async move {
-                let lines = match lucent_core::providers::lyrics::fetch_for(&source, &artist, &title, &album, dur_ms).await {
-                    Ok(l) => l,
-                    Err(e) => {
-                        // Offline or LRCLIB down: no line, retried on the next track.
-                        eprintln!("lucent-obsidian: lyrics: {e}");
-                        return;
-                    }
-                };
-                let is_spotifast = lucent_core::providers::spotifast::is_spotifast_aumid(&source);
-                let cacheable = !lines.is_empty() || !is_spotifast;
-                let lines = value(&lines);
-                if cacheable {
-                    if let Ok(mut c) = LYRICS.lock() {
-                        // A small cache: the same tracks come back, the rest is cheap to ask again.
-                        if c.len() >= 64 {
-                            c.clear();
-                        }
-                        c.insert(key.clone(), lines.clone());
-                    }
+                match track_lyrics(&source, &artist, &title, &album, dur_ms, &|_| ()).await {
+                    Ok(lines) => host.emit("lyrics", serde_json::json!({ "key": key, "lines": lines })),
+                    // Offline or the services down: no line, retried on the next track.
+                    Err(e) => eprintln!("lucent-obsidian: lyrics: {e}"),
                 }
-                host.emit("lyrics", serde_json::json!({ "key": key, "lines": lines }));
             });
         }
         Act::CopyText(t) => report("copy", clipboard::copy_text(&t)),
@@ -659,6 +770,9 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                 },
             })
         }
+        Act::WidgetOption(inst, key, v) => edit_settings(host, |s| {
+            s.widget_options.entry(inst).or_default().insert(key.into(), v);
+        }),
         Act::AddWidget(id) => emit("widget:add", Value::String(id.into())),
         Act::Rates => {
             let host = host.clone();
@@ -667,6 +781,20 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                     Ok(r) => host.emit("rates", value(&r)),
                     Err(e) => eprintln!("lucent-obsidian: rates: {e}"),
                 }
+            });
+        }
+        Act::Trends => {
+            // One request for the bars of every screen.
+            static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+                return;
+            }
+            *last = Some(Instant::now());
+            let host = host.clone();
+            rt.spawn(async move {
+                let r = lucent_core::providers::trends::fetch(&lucent_core::providers::trends::country()).await;
+                host.emit("trends", r.map_or_else(|e| serde_json::json!({ "error": e }), |l| value(&l)));
             });
         }
         Act::Search(q) => {
@@ -752,13 +880,119 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             emit(&format!("note:{id}"), Value::String(text));
         }
         Act::LoadNote(id) => emit(&format!("note:{id}"), Value::String(host.db().get_note(&id))),
+        Act::Stage => crate::stage::toggle(host, rt),
         Act::OpenLiner => slow("liner", || report("liner", lucent_core::win32::liner::focus_or_launch().map(drop))),
         Act::Poke(n) => poller.now(n),
         Act::Refresh(id) => refresh(host, rt, &id),
-        Act::SignIn(id) => match lucent_core::providers::accounts::start_login(host, id) {
-            Ok(watch) => drop(rt.spawn(watch)),
-            Err(e) => report("sign in", Err(e)),
-        },
+        Act::Setup(id) => emit("open:setup", Value::String(id)),
+        Act::UpdateAdminKeys => emit("admin:update", Value::Null),
+        Act::SignIn(id) => drop(rt.spawn(lucent_core::providers::accounts::sign_in(host.clone(), id))),
+        Act::ChatAis => {
+            let (host, rt) = (host.clone(), rt.clone());
+            slow("chat-ais", move || {
+                use lucent_core::{providers::chat, providers::local_ai, storage::secrets};
+                let mut ids: Vec<String> = chat::CHAT_AIS.iter().filter(|p| chat::available(p, |n| secrets::get(host.db(), n))).map(|p| p.to_string()).collect();
+                ids.extend(rt.block_on(local_ai::chat_ids()));
+                chat::rank(&mut ids);
+                host.emit("chat:ais", serde_json::json!(ids));
+            });
+        }
+        Act::ChatEffort(level) => edit_settings(host, |s| s.chat_effort = level.into()),
+        Act::UndoSettings => emit("settings:undo", Value::Null),
+        Act::ChatLocal(id, who, turns, changes, sure, catalog, effort) => {
+            let (host, model) = (host.clone(), who[lucent_core::providers::local_ai::PREFIX.len()..].to_string());
+            rt.spawn(async move {
+                use lucent_core::providers::{chat, local_ai};
+                let turns: Vec<chat::Turn> = turns.into_iter().map(|(who, text)| chat::Turn { who, text }).collect();
+                let set = |list: Vec<Value>| host.emit("chat:set", serde_json::json!({ "id": id, "who": who, "changes": list }));
+                let text = match local_ai::act(&model, &turns, &catalog, effort).await {
+                    Some(local_ai::Answer::Changes(list)) => return set(list.into_iter().map(|(row, value)| serde_json::json!({ "row": row, "value": value })).collect()),
+                    Some(local_ai::Answer::Text(text)) => Ok(text),
+                    None => {
+                        let texts: Vec<String> = changes.iter().map(|c| c.text.clone()).collect();
+                        let asked = turns.last().map_or("", |t| t.text.as_str());
+                        if let Some(c) = local_ai::pick(&model, asked, &texts, sure).await.map(|i| &changes[i]) {
+                            return set(vec![serde_json::json!({ "row": c.row, "value": c.value })]);
+                        }
+                        local_ai::reply(&model, &turns, effort).await
+                    }
+                };
+                let mut answer = match text {
+                    Ok(text) => serde_json::json!({ "id": id, "who": who, "text": text }),
+                    Err(error) => serde_json::json!({ "id": id, "who": who, "error": error }),
+                };
+                // A model may claim it changed something: Lucent says what is true.
+                if !changes.is_empty() {
+                    answer["unchanged"] = true.into();
+                }
+                host.emit("chat:reply", answer);
+            });
+        }
+        Act::LocalStatus => {
+            let host = host.clone();
+            rt.spawn(async move { host.emit("local-ai", lucent_core::providers::local_ai::status().await) });
+        }
+        Act::LocalStart => {
+            report("start Ollama", lucent_core::providers::local_ai::start());
+            // Ollama takes a few seconds to answer once started.
+            let host = host.clone();
+            rt.spawn(async move {
+                for _ in 0..10 {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    let s = lucent_core::providers::local_ai::status().await;
+                    let up = s["running"].as_bool() == Some(true);
+                    host.emit("local-ai", s);
+                    if up {
+                        break;
+                    }
+                }
+            });
+        }
+        Act::LocalInstall | Act::LocalPull(_) | Act::LocalDelete(_) => {
+            let host = host.clone();
+            rt.spawn(async move {
+                use lucent_core::providers::local_ai;
+                let tick = |_: &local_ai::Job| {
+                    let host = host.clone();
+                    // The status reads the job the download just stored.
+                    tokio::spawn(async move { host.emit("local-ai", local_ai::status().await) });
+                };
+                let r = match &act {
+                    Act::LocalInstall => local_ai::install(tick).await,
+                    Act::LocalPull(m) => local_ai::pull(m, tick).await,
+                    Act::LocalDelete(m) => local_ai::delete(m).await,
+                    _ => Ok(()),
+                };
+                report("local AI", r);
+                host.emit("local-ai", local_ai::status().await);
+            });
+        }
+        Act::Chat(id, who, turns, effort) if !lucent_core::providers::chat::keys(&who).is_empty() => {
+            let host = host.clone();
+            let region = host.settings().providers.minimax_region;
+            rt.spawn(async move {
+                use lucent_core::{providers::chat, storage::secrets};
+                let turns: Vec<chat::Turn> = turns.into_iter().map(|(who, text)| chat::Turn { who, text }).collect();
+                let answer = match chat::reply_with_key(&who, &turns, effort, &region, |n| secrets::get(host.db(), n)).await {
+                    Ok(text) => serde_json::json!({ "id": id, "who": who, "text": text }),
+                    Err(error) => serde_json::json!({ "id": id, "who": who, "error": error }),
+                };
+                host.emit("chat:reply", answer);
+            });
+        }
+        Act::Chat(id, who, turns, effort) => {
+            let host = host.clone();
+            // Up to 4 minutes: its own thread, never the act queue.
+            slow("chat", move || {
+                use lucent_core::providers::chat;
+                let turns: Vec<chat::Turn> = turns.into_iter().map(|(who, text)| chat::Turn { who, text }).collect();
+                let answer = match chat::reply(&who, &turns, effort) {
+                    Ok(text) => serde_json::json!({ "id": id, "who": who, "text": text }),
+                    Err(error) => serde_json::json!({ "id": id, "who": who, "error": error }),
+                };
+                host.emit("chat:reply", answer);
+            });
+        }
         // Slow or blocking: shell, devices, radios, the whole process list.
         Act::Radio(kind, on) => slow("radio", move || report("radio", telemetry::set_radio(kind, on))),
         Act::Hotspot(on) => slow("hotspot", move || report("hotspot", telemetry::set_hotspot(on))),
@@ -775,7 +1009,13 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         Act::Tray(id, action) => {
             let poller = poller.clone();
             slow("tray", move || {
-                report("tray icon", tray_icons::act(&id, action).map(drop));
+                match tray_icons::act(&id, action).map(drop) {
+                    Ok(()) => {}
+                    // An app whose icon never answers a message has no menu we could open (Bloody, NVIDIA's
+                    // container): a plain right click leaves nothing behind, as on Windows' bar — no toast.
+                    Err(_) if action == tray_icons::Action::Menu => {}
+                    Err(e) => report("tray icon", Err(e)),
+                }
                 poller.now(Need::Tray);
             })
         }
@@ -807,6 +1047,7 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                 Err(e) => report("desktop", Err(e)),
             })
         }
+        Act::TaskView => slow("taskview", move || report("task view", desktops::task_view())),
         Act::NewDesktop => {
             let poller = poller.clone();
             slow("desktop", move || {
@@ -827,6 +1068,14 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
         Act::LoadProfiles => {
             let ps = lucent_core::storage::profiles::Profiles::load(host.db());
             emit("profiles", serde_json::json!({ "active": ps.active, "names": ps.names() }));
+        }
+        Act::RunMode(id) => {
+            let host = host.clone();
+            slow("mode", move || crate::modes::run(&host, id))
+        }
+        Act::StartupMode => {
+            let host = host.clone();
+            slow("mode", move || crate::modes::run_startup(&host))
         }
         Act::Profile(_) => {}
         Act::Pin(..) | Act::PinStart(..) | Act::UnpinStart(_) | Act::StartPinColor(..) | Act::LucentSettings | Act::Toast(_) => {}
@@ -884,6 +1133,28 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                 poller.now(Need::Games);
             })
         }
+        Act::WallpaperSet(src, screen) => {
+            let poller = poller.clone();
+            slow("wallpaper", move || {
+                report("wallpaper", show_wallpaper(&src, screen));
+                poller.now(Need::Wallpapers);
+            })
+        }
+        Act::WallpaperAdd(owner, title, screen) => {
+            let poller = poller.clone();
+            slow("wallpaper-pick", move || {
+                let r = crate::overlay::pick_image(owner, &title).and_then(|p| p.map_or(Ok(()), |p| show_wallpaper(&crate::ui::wallpaper::add(&p)?.to_string_lossy(), screen)));
+                report("wallpaper", r);
+                poller.now(Need::Wallpapers);
+            })
+        }
+        Act::WallpaperFolder => slow("wallpaper-folder", move || {
+            let r = lucent_core::win32::wallpaper::folder().ok_or("no Pictures folder".to_string()).and_then(|d| {
+                std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+                app_search::open_path(&d.to_string_lossy())
+            });
+            report("wallpaper", r);
+        }),
         Act::GameRemove(launch, args) => {
             report("launcher", games::remove(host.db(), &launch, &args));
             emit("games:hidden", value(&games::hidden_count(host.db())));
@@ -959,12 +1230,41 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             let lang = lucent_core::i18n::Lang::parse(lang);
             slow("diagnostics", move || report("diagnostics export", crate::diag::export(&host, owner, lang)));
         }
+        Act::StartTile(slot, id) => edit_settings(host, |s| s.set_start_tile(slot, &id)),
+        Act::SiteIcon(url) => {
+            let host = host.clone();
+            rt.spawn(async move {
+                match site_icon::fetch(&url).await {
+                    Ok(()) => host.emit("siteicon", Value::String(url)),
+                    // Not the address: it is the user's own, and this goes to the log.
+                    Err(e) => report("site icon", Err(e)),
+                }
+            });
+        }
+        Act::PickStartFolder(slot, title) => {
+            let host = host.clone();
+            slow("start-folder", move || {
+                let r = crate::overlay::pick_folder(0, &title).map(|p| {
+                    let Some(p) = p else { return };
+                    let path = p.to_string_lossy();
+                    let name = p.file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy());
+                    edit_settings(&host, |s| s.set_start_tile(slot, &format!("folder\t{path}\t{name}")));
+                });
+                report("start folder", r)
+            });
+        }
+        Act::StartReset => edit_settings(host, |s| s.reset_start_layout()),
+        Act::StartSwap(footer, a, b) => edit_settings(host, |s| s.swap_start(footer, a, b)),
         Act::Dnd(on) => edit_settings(host, |s| s.do_not_disturb = on),
         Act::Flag(name, on) => edit_settings(host, |s| match name {
             "clear" => s.clear_mode = on,
             "ambiance" => s.music_ambiance = on,
             "bulge" => s.glass_bulge = on,
             "capture" => s.capture_visible = on,
+            "autohide" => s.auto_hide_dock = on,
+            "eco" => s.eco_mode = on,
+            "winsettings" => s.start_show_windows_settings = on,
+            "discord" => s.start_show_discord = on,
             _ => {}
         }),
         Act::PrayerAlerts(keys) => edit_settings(host, |s| s.prayer.alerts = keys),
@@ -981,6 +1281,13 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                 (s.prayer.latitude, s.prayer.longitude) = (lat, lon);
             }
         }),
+        Act::WifiDisconnect => {
+            let poller = poller.clone();
+            slow("wifi", move || {
+                report("wifi", wifi::disconnect());
+                poller.now(Need::Wifi);
+            })
+        }
         Act::WifiConnect(ssid) => {
             let poller = poller.clone();
             slow("wifi", move || {

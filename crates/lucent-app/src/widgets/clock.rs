@@ -1,20 +1,20 @@
 //! Clock and World Clocks (UtilityWidgets.tsx): the tile flips on the minute, the flyout holds the seconds, an analog
 //! dial, three time zones and a quick timer / stopwatch.
 
-use std::time::{Duration, Instant};
-
 use chrono::Timelike;
 use lucent_render::{Quad, Rgba};
+use serde::{Deserialize, Serialize};
 
 use super::format;
+use super::kept::Kept;
 use super::ui::{RED, Ui, glyph, text_w};
-use super::{Act, Cx, DockWidget, Span};
+use super::{Act, Cx, DockWidget, Span, option_choice};
 use crate::ui::paint::Align;
 use crate::ui::theme::{ink_on, with_alpha};
 
 pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
     match id {
-        "clock" => Some(Box::new(Clock { timer: None, month: None, selected: None })),
+        "clock" => Some(Box::new(Clock { timer: None, kept: Kept::default(), month: None, selected: None })),
         "world-clocks" => Some(Box::new(WorldClocks)),
         _ => None,
     }
@@ -24,7 +24,7 @@ const TIMER_MINUTES: [u32; 3] = [5, 15, 25];
 const DEFAULT_ZONES: [(&str, &str); 3] = [("NYC", "America/New_York"), ("LDN", "Europe/London"), ("TYO", "Asia/Tokyo")];
 
 /// Seconds to the next wall-clock minute.
-pub(super) fn to_next_minute(cx: &Cx) -> f32 {
+pub(crate) fn to_next_minute(cx: &Cx) -> f32 {
     60.0 - cx.now.second() as f32 - cx.now.nanosecond().min(999_999_999) as f32 / 1e9 + 0.02
 }
 
@@ -76,53 +76,78 @@ pub fn small_dial(ui: &mut Ui, c: (f32, f32), size: f32, t: chrono::NaiveDateTim
     ui.quad(Quad::new(c.0 - 1.4, c.1 - 1.4, 2.8, 2.8, accent).radius(1.4));
 }
 
-#[derive(Clone, Copy)]
+/// The quick timer (Unix ms), as it is stored.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 enum Timer {
-    Countdown { ends: Instant, minutes: u32 },
-    Stopwatch { started: Instant },
+    Countdown { ends: i64, minutes: u32 },
+    Stopwatch { started: i64 },
+}
+
+impl Timer {
+    /// Seconds on its face: left for a countdown, gone by for a stopwatch.
+    fn secs(self, now: i64) -> f64 {
+        let ms = match self {
+            Timer::Countdown { ends, .. } => ends - now,
+            Timer::Stopwatch { started } => now - started,
+        };
+        ms.max(0) as f64 / 1000.0
+    }
 }
 
 struct Clock {
-    // shortcut: in memory only (the WebView kept it in localStorage), so a restart drops a running timer; persist it
-    // in the notes table if that matters.
     timer: Option<Timer>,
+    kept: Kept,
     /// First day of the month the flyout's calendar shows (None = this month).
     month: Option<chrono::NaiveDate>,
     /// The day clicked in that calendar: its date and first events show under it.
     selected: Option<chrono::NaiveDate>,
 }
 
+/// Whether the clock tile shows seconds: per-widget override ("on" / "off") wins, else the global setting.
+fn show_seconds(cx: &Cx) -> bool {
+    match cx.opt("seconds") {
+        Some("on") => true,
+        Some("off") => false,
+        _ => cx.settings.show_seconds,
+    }
+}
+
 impl Clock {
-    fn readout(&self) -> Option<String> {
-        match self.timer? {
-            Timer::Countdown { ends, .. } => Some(format::clock(ends.saturating_duration_since(Instant::now()).as_secs_f64())),
-            Timer::Stopwatch { started } => Some(format::clock(started.elapsed().as_secs_f64())),
-        }
+    fn set_timer(&mut self, cx: &Cx, acts: &mut Vec<Act>, timer: Option<Timer>) {
+        self.timer = timer;
+        self.kept.save(cx, acts, "clock", &timer);
     }
 }
 
 impl DockWidget for Clock {
     fn tile(&mut self, ui: &mut Ui, r: [f32; 4], span: Span) {
         let cx = ui.cx;
-        // A countdown that ran out ends here, with a toast.
-        if let Some(Timer::Countdown { ends, minutes }) = self.timer {
-            if Instant::now() >= ends {
-                let title = cx.tf("clock.timerDone", &[("minutes", &minutes.to_string())]);
-                let at = super::format::time(cx.lang, &cx.settings.time_format, &cx.now);
-                ui.act(Act::Toast(crate::toast::Toast::new(format!("clock-timer-{}", cx.now.timestamp_millis()), "system", title, Some(at))));
-                self.timer = None;
-            }
-        }
+        self.unseen(cx, ui.acts);
         if ui.card(r, true) {
             ui.toggle_flyout = true;
         }
         let cy = r[1] + r[3] / 2.0;
         let one = span == Span::One;
-        let big = if one { cx.size.font } else { cx.size.font + 4.0 };
+        let with_secs = show_seconds(cx);
+        let time = if with_secs {
+            format::time_with_seconds(cx.lang, &cx.settings.time_format, &cx.now)
+        } else {
+            format::time(cx.lang, &cx.settings.time_format, &cx.now)
+        };
+        let mut big = if one { cx.size.font } else { cx.size.font + 4.0 };
+        if one && with_secs {
+            let max_w = (r[2] - 8.0).max(1.0);
+            let w = text_w(ui.m, &time, big, 600);
+            if w > max_w {
+                big = (big * (max_w / w)).max(9.0);
+            }
+        }
         let small = cx.size.small;
-        let time = format::time(cx.lang, &cx.settings.time_format, &cx.now);
         let today = cx.now.date_naive();
         let date = format::ordered_date(&cx.settings.date_format, today).unwrap_or_else(|| if one { format::numeric_date(cx.lang, today) } else { format::medium_date(cx.lang, today) });
+        // A side bar's tile fits no year.
+        let date = if cx.settings.side() { format::without_year(&date, chrono::Datelike::year(&today)) } else { date };
         let gap = 1.0;
         let top = cy - (big * 1.2 + small * 1.2 + gap) / 2.0;
         ui.label_ltr(&time, big, 600, r[0] + 4.0, r[2] - 8.0, top + big * 0.6, Align::Center, cx.theme.text);
@@ -243,7 +268,7 @@ impl DockWidget for Clock {
         y += 40.0 + 12.0;
 
         // Quick timer.
-        let readout = self.readout();
+        let readout = self.timer.map(|t| format::clock(t.secs(now.timestamp_millis())));
         let cy = y + 12.0;
         match &readout {
             Some(s) => {
@@ -254,7 +279,7 @@ impl DockWidget for Clock {
             }
         }
         if self.timer.is_some() && ui.icon_button([ui.at(r, r[2] - 24.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0], glyph::CLOSE, 12.0, text_c, None) {
-            self.timer = None;
+            self.set_timer(ui.cx, ui.acts, None);
         }
         y += 24.0 + 6.0;
         let bw = (r[2] - 6.0 * 3.0) / 4.0;
@@ -273,23 +298,55 @@ impl DockWidget for Clock {
             if minutes == 0 {
                 ui.glyph(glyph::TIMER, 13.0, x + bw / 2.0, y + 14.0, ink);
             } else {
-                ui.label_ltr(&format!("{minutes} min"), 12.0, 600, x, bw, y + 14.0, Align::Center, ink);
+                let label = format::minutes_short(cx.lang, minutes as i64);
+                ui.label(&label, 12.0, 600, x, bw, y + 14.0, Align::Center, ink);
             }
             if ui.clicked(b) {
-                self.timer = Some(if minutes == 0 {
-                    Timer::Stopwatch { started: Instant::now() }
-                } else {
-                    Timer::Countdown { ends: Instant::now() + Duration::from_secs(minutes as u64 * 60), minutes }
-                });
+                let ms = now.timestamp_millis();
+                let timer = if minutes == 0 { Timer::Stopwatch { started: ms } } else { Timer::Countdown { ends: ms + minutes as i64 * 60_000, minutes } };
+                self.set_timer(ui.cx, ui.acts, Some(timer));
             }
         }
         y += 28.0;
         y - r[1]
     }
 
+    fn options(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
+        let cx = ui.cx;
+        let now = cx.opt("seconds").unwrap_or("auto");
+        option_choice(
+            ui,
+            r,
+            r[1],
+            "seconds",
+            cx.t("wopt.seconds"),
+            &[("auto", cx.t("settings.timeAuto")), ("off", cx.t("switch.off")), ("on", cx.t("switch.on"))],
+            now,
+        )
+    }
+
+    fn unseen(&mut self, cx: &Cx, acts: &mut Vec<Act>) -> Option<f32> {
+        if let Some(timer) = self.kept.sync(cx, acts, "clock") {
+            self.timer = timer;
+        }
+        // A countdown that ran out ends here, with a toast (also one that ran out while Lucent was closed). Its id is
+        // the countdown's: two docks showing this clock make one toast.
+        let Some(Timer::Countdown { ends, minutes }) = self.timer else { return None };
+        let left = ends - cx.now.timestamp_millis();
+        if left > 0 {
+            return Some(left as f32 / 1000.0);
+        }
+        let title = cx.tf("clock.timerDone", &[("minutes", &minutes.to_string())]);
+        let end = chrono::DateTime::from_timestamp_millis(ends).map_or(cx.now, |t| t.with_timezone(&chrono::Local));
+        let at = super::format::time(cx.lang, &cx.settings.time_format, &end);
+        acts.push(Act::Toast(crate::toast::Toast::new(format!("clock-timer-{ends}"), "system", title, Some(at))));
+        self.set_timer(cx, acts, None);
+        None
+    }
+
     fn tick(&self, cx: &Cx, open: bool) -> Option<f32> {
-        // Seconds only while they show (flyout) or while a countdown must end on time.
-        if open || matches!(self.timer, Some(Timer::Countdown { .. })) { Some(to_next_second(cx)) } else { Some(to_next_minute(cx)) }
+        // Seconds only while they show (tile option or flyout) or while a countdown must end on time.
+        if open || show_seconds(cx) || matches!(self.timer, Some(Timer::Countdown { .. })) { Some(to_next_second(cx)) } else { Some(to_next_minute(cx)) }
     }
 }
 
@@ -318,6 +375,12 @@ impl DockWidget for WorldClocks {
             let x = ui.at([r[0] + 4.0, r[1], r[2] - 8.0, r[3]], i as f32 * cell, cell);
             let t = in_zone(cx, zone);
             let time = t.map_or_else(|| cx.t("worldClocks.badZone").to_string(), |t| format::time(cx.lang, &cx.settings.time_format, &t));
+            // A side bar has no room next to the dial: the city over its time.
+            if span == Span::One && cx.settings.side() {
+                ui.label(label, small, 600, r[0] + 2.0, r[2] - 4.0, cy - small * 0.6, Align::Center, cx.theme.text);
+                ui.label_ltr(&time, small, 400, r[0] + 2.0, r[2] - 4.0, cy + small * 0.6, Align::Center, cx.theme.muted);
+                break;
+            }
             let tw = text_w(ui.m, label, small, 600).max(text_w(ui.m, &time, small, 400)).min(cell - 30.0);
             let total = if t.is_some() { 22.0 + 6.0 + tw } else { tw };
             let x0 = x + (cell - total) / 2.0;

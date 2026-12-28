@@ -2,6 +2,8 @@
 //! Pointer input arrives between frames (`Input`); a click is a press and a release both inside the rect. The one
 //! thing kept across frames is which control holds the pointer (a slider being dragged) and scroll offsets.
 
+use lucent_core::providers::lyrics::Line;
+use lucent_core::win32::sfx::{self, Sfx};
 use std::collections::HashMap;
 
 use lucent_render::{Quad, Rgba};
@@ -12,6 +14,26 @@ use crate::dock::{Button, Measure};
 use crate::ui::menu;
 use crate::ui::paint::{Align, Painter};
 use crate::ui::theme::{Body, Theme, lighten, rgba, with_alpha};
+
+/// The Lucide icon (`ui::lucide::ICONS`) the 2.x web bar drew where the native bar draws a Segoe Fluent glyph.
+pub fn lucide_for(g: char) -> Option<&'static str> {
+    use glyph::*;
+    const MAP: &[(char, &str)] = &[
+        (WIFI, "wifi"), (ETHERNET, "ethernet-port"), (BLUETOOTH, "bluetooth"), (HOTSPOT, "radio-tower"), (MOON, "moon"),
+        (SUN, "sun"), (CLOUD, "cloud"), (BOLT, "zap"), (SUNRISE, "sunrise"), (GLOBE, "globe"), (KEYBOARD, "keyboard"),
+        (MIC, "mic"), (VOLUME[0], "volume"), (VOLUME[1], "volume-1"), (VOLUME[2], "volume-2"), (VOLUME[3], "volume-2"),
+        (MUTE, "volume-x"), (PLAY, "play-fill"), (PAUSE, "pause-fill"), (PREV, "skip-back-fill"), (NEXT, "skip-forward-fill"),
+        (MUSIC, "music"), (CALENDAR, "calendar"), (CPU, "cpu"), (RAM, "memory-stick"), (GPU, "gpu"), (TEMP, "thermometer"),
+        (GAME, "gamepad-2"), (CODE, "code"), (PASTE, "clipboard"), (NOTE, "sticky-note"), (DESKTOPS, "layout-grid"),
+        (DELETE, "trash-2"), (PIN, "pin"), (UNPIN, "pin-off"), (POWER, "power"), (ADD, "plus"), (CLOSE, "x"),
+        (REFRESH, "rotate-cw"), (SETTINGS, "settings"), (UP, "chevron-up"), (DOWN, "chevron-down"), (SEARCH, "search"),
+        (BATTERY, "battery-full"), (CHARGING, "battery-charging"), (DOC, "file"), (FOLDER, "folder"), (DRIVE, "hard-drive"),
+        (USB, "usb"), (HISTORY, "history"), (FLAG, "flag"), (CHECK, "check"), (LIST, "list"), (LAYERS, "layers"),
+        (PHOTO, "image"), (PULSE, "activity"), (INBOX, "inbox"), (OPEN, "external-link"), (TIMER, "timer"),
+        (LOCK, "lock"), (UNLOCK, "lock-open"), (CHAT, "message-circle"), (EYE, "eye"), (EYE_OFF, "eye-off"),
+    ];
+    MAP.iter().find(|(c, _)| *c == g).map(|(_, n)| *n)
+}
 
 /// `--lb-green / amber / red / purple` (dark themes).
 pub const GREEN: Rgba = rgba(0x30, 0xD1, 0x58, 1.0);
@@ -78,6 +100,11 @@ pub mod glyph {
     pub const INBOX: char = '\u{E8D1}';
     pub const OPEN: char = '\u{E8A7}';
     pub const TIMER: char = '\u{E916}';
+    pub const LOCK: char = '\u{E72E}';
+    pub const UNLOCK: char = '\u{E785}';
+    pub const EYE: char = '\u{E7B3}';
+    pub const EYE_OFF: char = '\u{ED1A}';
+    pub const CHAT: char = '\u{E8BD}';
     pub const DOWNLOAD: char = '\u{E896}';
     pub const FIRE: char = '\u{ECAD}';
     pub const BELL: char = '\u{EA8F}';
@@ -95,6 +122,8 @@ pub enum KeyIn {
     Text(String),
     Backspace,
     Enter,
+    /// Explicit elevation request, handled only for selected app results.
+    AdminEnter,
     Escape,
     Up,
     Down,
@@ -159,6 +188,8 @@ pub struct Input {
     pub keys: Vec<KeyIn>,
     /// The control holding the pointer (slider drag), by id.
     pub active: Option<u64>,
+    /// The press held by `active` has moved: a drag, no longer a click.
+    pub dragged: bool,
     /// Scroll offsets by id, CSS px.
     pub scroll: HashMap<u64, f32>,
     /// Switch positions (0 off .. 1 on) and when they were last drawn, keyed by place.
@@ -175,6 +206,7 @@ impl Input {
     pub fn pointer_down(&mut self, b: Button, p: (f32, f32)) {
         self.cursor = p;
         self.press = Some((p.0, p.1, b));
+        self.dragged = false;
         // The mouse takes over: no focus ring.
         self.kb_focus = None;
         self.press_at = Some((p.0, p.1, b));
@@ -189,6 +221,12 @@ impl Input {
         if b == Button::Left {
             self.down = false;
         }
+    }
+
+    /// A click or a key this frame: what it changed may already be painted above it, so one more frame is due (nothing
+    /// else would draw it until the mouse moves).
+    pub fn acted(&self) -> bool {
+        self.release.is_some() || self.kb_activate || !self.keys.is_empty()
     }
 
     pub fn end_frame(&mut self) {
@@ -207,6 +245,22 @@ impl Input {
 /// Width of `text` in CSS px (measured at scale 1: sizing only, the frame measures at the real scale).
 pub fn text_w(m: &mut dyn Measure, text: &str, size: f32, weight: u16) -> f32 {
     m.measure(text, lucent_render::TextStyle { size, weight, icons: false })[0]
+}
+
+/// A track's gradient as its filled part (`share` of it) draws it: stops past the fill land over 1, where the shader
+/// never gets; `mirror` for a bar filled from the right.
+pub fn on_fill(at: [f32; 3], colors: [Rgba; 3], share: f32, mirror: bool) -> ([f32; 3], [Rgba; 3]) {
+    let [a, b, c] = at.map(|s| s / share);
+    if mirror { ([1.0 - c, 1.0 - b, 1.0 - a], [colors[2], colors[1], colors[0]]) } else { ([a, b, c], colors) }
+}
+
+/// uv of the part of a picture (image on `b` of its square layer) that fills `r`, `zoom` times closer, `at` 0..1 across
+/// and down of what is left over.
+pub fn crop_picture(r: [f32; 4], b: [f32; 4], zoom: f32, at: (f32, f32)) -> [f32; 4] {
+    let (_, uv) = fit_picture(r, b, true);
+    let (w, h) = ((uv[2] - uv[0]) / zoom, (uv[3] - uv[1]) / zoom);
+    let (u, v) = (b[0] + (b[2] - b[0] - w) * at.0, b[1] + (b[3] - b[1] - h) * at.1);
+    [u, v, u + w, v + h]
 }
 
 /// Rect and uv of a picture whose image covers `b` (u0 v0 u1 v1 of a square layer) drawn in `r`: cropped to fill
@@ -240,15 +294,96 @@ pub fn inside(r: [f32; 4], p: (f32, f32)) -> bool {
     p.0 >= r[0] && p.0 < r[0] + r[2] && p.1 >= r[1] && p.1 < r[1] + r[3]
 }
 
-/// Quads `flyout_card` draws (shadow, body, sheen).
-pub fn flyout_card(p: &mut Painter, t: &Theme, r: [f32; 4], a: f32) {
-    let [x, y, w, h] = r;
-    p.quad(Quad::new(x, y + 6.0, w, h, [0.0, 0.0, 0.0, t.shadow.max(0.12)]).radius(menu::RADIUS).soft(12.0).opacity(a));
-    let fill = [t.menu[0], t.menu[1], t.menu[2], t.menu[3].max(0.94)];
-    p.quad(Quad::new(x, y, w, h, fill).radius(menu::RADIUS).border(1.0, t.border).opacity(a));
-    if t.sheen[0] > 0.0 {
+/// The live glass behind the open cards.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CardGlass {
+    /// How much of it shows, 0 (a near-opaque card: no capture yet, or a solid theme) .. 1.
+    pub shown: f32,
+    /// Smoke over it, 0..1: more on a bright desktop, so the white type holds.
+    pub smoke: f32,
+    /// The renderer paints the whole card, fill and shadow too (`fill`), in whatever shape it has just then.
+    pub painted: bool,
+}
+
+impl CardGlass {
+    /// How much of the menu colour covers the glass: the near-opaque card (`solid`), then only the smoke.
+    pub fn fill(&self, solid: f32) -> f32 {
+        solid * (1.0 - self.shown) + self.smoke * self.shown
+    }
+}
+
+/// How long a card takes to come out of its button, and to go back in (s).
+const CARD_OPEN: f32 = 0.30;
+const CARD_CLOSE: f32 = 0.20;
+
+/// One step of a card's opening `t` (0 = in its button, 1 = open). True while it moves.
+pub fn card_step(t: &mut f32, open: bool, dt: f32) -> bool {
+    *t = (*t + if open { dt / CARD_OPEN } else { -dt / CARD_CLOSE }).clamp(0.0, 1.0);
+    *t != if open { 1.0 } else { 0.0 }
+}
+
+/// An open flyout or menu as drawn this frame (CSS px). It comes out of its button as a drop of glass, held to the bar by
+/// a neck that thins and lets go; closing is the same backwards.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Card {
+    pub rect: [f32; 4],
+    pub radius: f32,
+    /// Its place once open: what the capture has to cover.
+    pub full: [f32; 4],
+    pub alpha: f32,
+    /// Where it holds to the bar, and the neck's width (0: it let go).
+    pub neck: ([f32; 2], f32),
+}
+
+impl Card {
+    /// In its place, or fading there.
+    pub fn still(rect: [f32; 4], alpha: f32) -> Card {
+        Card { rect, radius: menu::RADIUS, full: rect, alpha, neck: ([0.0; 2], 0.0) }
+    }
+
+    /// On its way from the button `from` to `full`. It rises first and widens a moment later, like a drop.
+    pub fn grown(from: [f32; 4], full: [f32; 4], t: f32) -> Card {
+        if t >= 1.0 {
+            return Card::still(full, 1.0);
+        }
+        let out = |t: f32| 1.0 - (1.0 - t.max(0.0)).powi(3);
+        let (rise, widen) = (out(t), out((t - 0.04) / 0.96));
+        let d = from[2].min(from[3]);
+        let (cx, cy) = (from[0] + from[2] / 2.0, from[1] + from[3] / 2.0);
+        let mix = |a: f32, b: f32, k: f32| a + (b - a) * k;
+        let (w, h) = (mix(d, full[2], widen), mix(d, full[3], rise));
+        let rect = [mix(cx, full[0] + full[2] / 2.0, widen) - w / 2.0, mix(cy, full[1] + full[3] / 2.0, rise) - h / 2.0, w, h];
+        // Between the button and the card's near side.
+        let near = if full[1] > from[1] { (full[1] + from[1] + from[3]) / 2.0 } else { (full[1] + full[3] + from[1]) / 2.0 };
+        let hold = ((0.85 - t) / 0.5).clamp(0.0, 1.0);
+        Card { rect, radius: mix(w.min(h) / 2.0, menu::RADIUS, rise * rise), full, alpha: 1.0, neck: ([cx, near], 44.0 * hold * hold * (3.0 - 2.0 * hold)) }
+    }
+
+    /// How much of its content shows at `t`: the drop first, then what is on it.
+    pub fn content(t: f32) -> f32 {
+        let k = ((t - 0.4) / 0.5).clamp(0.0, 1.0);
+        k * k * (3.0 - 2.0 * k)
+    }
+}
+
+/// Quads `flyout_card` draws (shadow, body, sheen): `solid` is the body's opacity without glass. Over live glass only
+/// the edge is drawn here: the renderer paints the card itself.
+pub fn flyout_card(p: &mut Painter, t: &Theme, card: &Card, solid: f32, glass: CardGlass) {
+    let ([x, y, w, h], a, radius) = (card.rect, card.alpha, card.radius.min(card.rect[2].min(card.rect[3]) / 2.0));
+    let flat = 1.0 - glass.shown;
+    let edge = [t.border[0], t.border[1], t.border[2], t.border[3] * (0.3 + 0.7 * flat)];
+    if glass.painted {
+        // It would cross the neck.
+        let whole = 1.0 - (card.neck.1 / 8.0).min(1.0);
+        p.quad(Quad::new(x, y, w, h, [0.0; 4]).radius(radius).border(1.0, edge).opacity(a * whole));
+        return;
+    }
+    p.quad(Quad::new(x, y + 6.0, w, h, [0.0, 0.0, 0.0, t.shadow.max(0.12) * flat]).radius(radius).soft(12.0).opacity(a));
+    p.quad(Quad::new(x, y, w, h, [t.menu[0], t.menu[1], t.menu[2], glass.fill(solid)]).radius(radius).border(1.0, edge).opacity(a));
+    if t.sheen[0] * flat > 0.0 {
+        let a = a * flat;
         let white = |v: f32| [1.0, 1.0, 1.0, v];
-        p.quad(Quad::new(x, y, w, h, [1.0; 4]).radius(menu::RADIUS).ramp(0.0, [0.0, t.sheen[2], 1.0], [white(t.sheen[0]), white(t.sheen[1]), white(0.0)]).opacity(a));
+        p.quad(Quad::new(x, y, w, h, [1.0; 4]).radius(radius).ramp(0.0, [0.0, t.sheen[2], 1.0], [white(t.sheen[0]), white(t.sheen[1]), white(0.0)]).opacity(a));
     }
 }
 
@@ -263,11 +398,15 @@ pub struct Ui<'a> {
     pub m: &'a mut dyn Measure,
     pub input: &'a mut Input,
     pub acts: &'a mut Vec<Act>,
+    /// Only dock tiles can place one line outside the bar.
+    pub dock_lyric: Option<&'a mut Option<(f32, Line, i64)>>,
     pub cx: &'a Cx<'a>,
     /// Fade of everything drawn (flyout in / out).
     pub alpha: f32,
     /// Input is answered (off while a flyout fades).
     pub enabled: bool,
+    /// The clipped area being painted (`clipped`): what is cut out of view takes no pointer either.
+    view: [f32; 4],
     pub id_base: u64,
     /// This widget's flyout is open (tiles that open different lists from one flyout).
     pub open: bool,
@@ -288,7 +427,7 @@ pub struct Ui<'a> {
 
 impl<'a> Ui<'a> {
     pub fn new(p: &'a mut Painter, m: &'a mut dyn Measure, input: &'a mut Input, acts: &'a mut Vec<Act>, cx: &'a Cx<'a>, alpha: f32) -> Ui<'a> {
-        Ui { kb_n: Default::default(), kb_last: std::cell::Cell::new([f32::NAN; 4]), kb_rect: Default::default(), a11y: Default::default(), a11y_name: Default::default(), a11y_kind: std::cell::Cell::new(Kind::Button), p, m, input, acts, cx, alpha, enabled: true, id_base: 0, open: false, toggle_flyout: false, close_flyout: false, backdrop_cover: false, moving: false, wake: None, icons: Vec::new(), pictures: Vec::new() }
+        Ui { kb_n: Default::default(), kb_last: std::cell::Cell::new([f32::NAN; 4]), kb_rect: Default::default(), a11y: Default::default(), a11y_name: Default::default(), a11y_kind: std::cell::Cell::new(Kind::Button), p, m, input, acts, dock_lyric: None, cx, alpha, enabled: true, view: [-1e6, -1e6, 2e6, 2e6], id_base: 0, open: false, toggle_flyout: false, close_flyout: false, backdrop_cover: false, moving: false, wake: None, icons: Vec::new(), pictures: Vec::new() }
     }
 
     pub fn id(&self, n: u64) -> u64 {
@@ -318,8 +457,13 @@ impl<'a> Ui<'a> {
 
     // ------------------------------------------------------------------ input
 
+    /// `p` is on the part of `r` in view.
+    fn on(&self, r: [f32; 4], p: (f32, f32)) -> bool {
+        inside(r, p) && inside(self.view, p)
+    }
+
     pub fn hovered(&self, r: [f32; 4]) -> bool {
-        self.enabled && inside(r, self.input.cursor)
+        self.enabled && self.on(r, self.input.cursor)
     }
 
     /// Counts `r` as the next keyboard stop of the frame (a repeat of the same rect is the same stop): true when
@@ -371,21 +515,35 @@ impl<'a> Ui<'a> {
     }
 
     pub fn clicked_with(&self, r: [f32; 4], b: Button) -> bool {
-        if b == Button::Left && self.kb_stop(r) && self.input.kb_activate {
-            return true;
+        let hit = b == Button::Left && self.kb_stop(r) && self.input.kb_activate
+            || self.enabled
+                && self.input.release.is_some_and(|(x, y, rb)| rb == b && self.on(r, (x, y)))
+                && self.input.press_at.is_some_and(|(x, y, pb)| pb == b && self.on(r, (x, y)));
+        if hit {
+            sfx::play(Sfx::Tap);
         }
-        self.enabled
-            && self.input.release.is_some_and(|(x, y, rb)| rb == b && inside(r, (x, y)))
-            && self.input.press_at.is_some_and(|(x, y, pb)| pb == b && inside(r, (x, y)))
+        hit
     }
 
     pub fn clicked(&self, r: [f32; 4]) -> bool {
         self.clicked_with(r, Button::Left)
     }
 
+    /// A picture to click: `name` is what a screen reader says for it.
+    pub fn clicked_named(&self, r: [f32; 4], name: &str) -> bool {
+        *self.a11y_name.borrow_mut() = name.to_string();
+        self.clicked(r)
+    }
+
+    /// Whether any of `r` shows in the scrolled area being painted.
+    pub fn in_view(&self, r: [f32; 4]) -> bool {
+        let v = self.view;
+        r[0] < v[0] + v[2] && r[0] + r[2] > v[0] && r[1] < v[1] + v[3] && r[1] + r[3] > v[1]
+    }
+
     /// Held down on `r` right now.
     pub fn held(&self, r: [f32; 4]) -> bool {
-        self.enabled && self.input.down && self.input.press_at.is_some_and(|(x, y, b)| b == Button::Left && inside(r, (x, y))) && inside(r, self.input.cursor)
+        self.enabled && self.input.down && self.input.press_at.is_some_and(|(x, y, b)| b == Button::Left && self.on(r, (x, y))) && self.on(r, self.input.cursor)
     }
 
     /// Wheel lines over `r` (taken: one control gets them).
@@ -462,6 +620,43 @@ impl<'a> Ui<'a> {
         self.p.label(self.m, text, size, weight, x, w, cy, align, c)
     }
 
+    /// `text` in `[x, w]` while `hovered` and wider than the box: a clipped ticker scrolling the whole text past (a
+    /// second copy follows after a gap, so it loops), redrawn every frame until the pointer leaves. Returns false when
+    /// the caller should draw its plain ellipsized `label` instead (not hovered, or it fits).
+    #[allow(clippy::too_many_arguments)]
+    pub fn marquee(&mut self, text: &str, size: f32, weight: u16, x: f32, w: f32, cy: f32, color: Rgba, hovered: bool) -> bool {
+        let tw = self.measure(text, size, weight);
+        let key = self.id_base ^ 0x6d61_7271_5f71_7565;
+        if !hovered || tw <= w || w <= 0.0 {
+            self.input.anim.remove(&key);
+            return false;
+        }
+        const SPEED: f32 = 34.0;
+        const GAP: f32 = 28.0;
+        let cycle = (tw + GAP).max(1.0);
+        let now = std::time::Instant::now();
+        let elapsed = match self.input.anim.get(&key).copied() {
+            Some((e, at)) => e + now.duration_since(at).as_secs_f32().min(0.1),
+            None => 0.0,
+        };
+        if self.input.anim.len() > 256 {
+            self.input.anim.clear();
+        }
+        self.input.anim.insert(key, (elapsed, now));
+        let off = (elapsed * SPEED) % cycle;
+        self.a11y_text(text, x, w, cy, size);
+        let rtl = self.rtl();
+        // Left to right the text travels left; right to left it travels right from its right-aligned start.
+        let base = if rtl { x + w - tw + off } else { x - off };
+        let other = if rtl { base - cycle } else { base + cycle };
+        self.clipped([x, cy - size, w, size * 2.0 + 2.0], |ui| {
+            ui.text(text, size, weight, base, cy, color);
+            ui.text(text, size, weight, other, cy, color);
+        });
+        self.moving = true;
+        true
+    }
+
     /// An app icon (`icon_key` of lucent-core) in `r`; a rounded placeholder until it is loaded.
     pub fn app_icon(&mut self, key: &str, r: [f32; 4]) {
         if key.is_empty() {
@@ -477,12 +672,41 @@ impl<'a> Ui<'a> {
         }
     }
 
+    /// A tray icon: a picture the app drew (`data:`) keeps its own pixels, one read from a program fills `r`.
+    pub fn tray_icon(&mut self, key: &str, r: [f32; 4]) -> bool {
+        if key.is_empty() {
+            return false;
+        }
+        if !key.starts_with("data:") {
+            self.app_icon(key, r);
+            return true;
+        }
+        let Some(edge) = crate::ui::icons::png_max_edge(key) else { return false };
+        let r = crate::ui::icons::native_icon_rect(r, edge, self.p.s);
+        self.icons.push(key.to_string());
+        if let Some(layer) = self.cx.icons.peek(key) {
+            self.quad(Quad::new(r[0], r[1], r[2], r[3], [0.0; 4]).native_icon(layer));
+        }
+        true
+    }
+
     /// The icon layer `key` in `r` if it is loaded (asked of the loader either way). False: draw a stand-in.
     pub fn loaded_icon(&mut self, key: &str, r: [f32; 4]) -> bool {
         self.icons.push(key.to_string());
         let Some(layer) = self.cx.icons.peek(key) else { return false };
         self.quad(Quad::new(r[0], r[1], r[2], r[3], [0.0; 4]).icon(layer));
         true
+    }
+
+    /// One half (`side` 0 left, 1 right) of a picture kept as two icon layers, drawn over the rounded card `r` and cut to `half`.
+    pub fn wall_half(&mut self, key: &str, r: [f32; 4], half: [f32; 4], side: f32, radius: f32) {
+        self.icons.push(key.to_string());
+        let Some(layer) = self.cx.icons.peek(key) else { return };
+        let old = self.p.push_clip(half);
+        let mut q = Quad::new(r[0], r[1], r[2], r[3], [0.0; 4]).radius(radius).icon(layer);
+        q.uv = [-side, 0.0, 2.0 - side, 1.0];
+        self.quad(q);
+        self.p.pop_clip(old);
     }
 
     /// A white mask icon (`key`) in `r`, tinted `color`; false until it is loaded.
@@ -513,6 +737,17 @@ impl<'a> Ui<'a> {
         self.pictures.push((key.to_string(), String::new()));
         let (rect, uv) = fit_picture(r, b, cover);
         self.quad(Quad::new(rect[0], rect[1], rect[2], rect[3], [0.0; 4]).radius(radius).picture(layer, uv));
+        true
+    }
+
+    /// A picture always filling `r`: the part `at` (0..1 across and down), `zoom` times closer.
+    pub fn picture_part(&mut self, key: &str, src: &str, r: [f32; 4], radius: f32, zoom: f32, at: (f32, f32)) -> bool {
+        let Some((layer, b)) = self.cx.pictures.peek(key) else {
+            self.pictures.push((key.to_string(), src.to_string()));
+            return false;
+        };
+        self.pictures.push((key.to_string(), String::new()));
+        self.quad(Quad::new(r[0], r[1], r[2], r[3], [0.0; 4]).radius(radius).picture(layer, crop_picture(r, b, zoom, at)));
         true
     }
 
@@ -557,25 +792,22 @@ impl<'a> Ui<'a> {
         true
     }
 
-    /// The same, cropped instead of stretched: the cover keeps its shape and overflows the rect (the notch).
-    pub fn picture_blurred_cropped(&mut self, key: &str, src: &str, r: [f32; 4], radius: f32, lod: f32) -> bool {
-        let Some((layer, b)) = self.cx.pictures.peek(key) else {
-            self.pictures.push((key.to_string(), src.to_string()));
-            return false;
-        };
-        self.pictures.push((key.to_string(), String::new()));
-        let (rect, uv) = fit_picture(r, b, true);
-        self.quad(Quad::new(rect[0], rect[1], rect[2], rect[3], [0.0; 4]).radius(radius).picture(layer, uv).blurred(lod));
-        true
-    }
-
     pub fn glyph(&mut self, g: char, size: f32, cx: f32, cy: f32, color: Rgba) {
+        // « Mode Legacy »: the 2.x web bar's Lucide icon in place of the Segoe Fluent glyph (the glyph until it is loaded).
+        if self.cx.settings.legacy_mode {
+            if let Some(name) = lucide_for(g) {
+                let s = size * 1.05;
+                if self.loaded_mask(&crate::ui::icons::lucide_key(name), [cx - s / 2.0, cy - s / 2.0, s, s], color) {
+                    return;
+                }
+            }
+        }
         let c = self.fade(color);
         self.p.glyph(self.m, g, size, cx, cy, c);
     }
 
-    /// A karaoke line at (`x`, `cy`): the whole `text` dimmed, then its sung share (`fill`, 0..1, from the reading
-    /// start) over it in full `color`. Returns its width.
+    /// A karaoke line at (`x`, `cy`): the whole `text` dimmed, then its sung share (`fill`, 0..1, from where the text
+    /// itself starts) over it in full `color`. Returns its width.
     #[allow(clippy::too_many_arguments)]
     pub fn karaoke(&mut self, text: &str, size: f32, weight: u16, x: f32, cy: f32, color: Rgba, fill: f32) -> f32 {
         let w = self.measure(text, size, weight);
@@ -583,7 +815,7 @@ impl<'a> Ui<'a> {
         self.text(text, size, weight, x, cy, [color[0], color[1], color[2], color[3] * 0.38]);
         if fill > 0.0 {
             let fw = w * fill.min(1.0);
-            let from = if self.rtl() { x + w - fw } else { x };
+            let from = if caret::is_rtl(text) { x + w - fw } else { x };
             self.clipped([from, cy - size * 1.5, fw, size * 3.0], |ui| ui.text(text, size, weight, x, cy, color));
         }
         w
@@ -591,7 +823,11 @@ impl<'a> Ui<'a> {
 
     pub fn clipped<T>(&mut self, r: [f32; 4], f: impl FnOnce(&mut Ui) -> T) -> T {
         let old = self.p.push_clip(r);
+        let v = self.view;
+        let (x, y) = (v[0].max(r[0]), v[1].max(r[1]));
+        self.view = [x, y, (v[0] + v[2]).min(r[0] + r[2]) - x, (v[1] + v[3]).min(r[1] + r[3]) - y];
         let out = f(self);
+        self.view = v;
         self.p.pop_clip(old);
         out
     }
@@ -649,6 +885,19 @@ impl<'a> Ui<'a> {
         }
     }
 
+    /// The same with a gradient that belongs to the whole track: `at` = its stops as shares of the track.
+    pub fn progress_ramp(&mut self, r: [f32; 4], frac: f32, at: [f32; 3], colors: [Rgba; 3]) {
+        let track = self.t().track;
+        let f = frac.clamp(0.0, 1.0);
+        self.quad(Quad::new(r[0], r[1], r[2], r[3], track).radius(r[3] / 2.0));
+        if f > 0.0 {
+            let w = (r[2] * f).max(r[3]);
+            let x = if self.rtl() { r[0] + r[2] - w } else { r[0] };
+            let (at, colors) = on_fill(at, colors, w / r[2], self.rtl());
+            self.quad(Quad::new(x, r[1], w, r[3], colors[0]).ramp(1.0, at, colors).radius(r[3] / 2.0));
+        }
+    }
+
     /// The same, never mirrored (media seek bar).
     pub fn progress_ltr(&mut self, r: [f32; 4], frac: f32, color: Rgba) {
         let track = self.t().track;
@@ -659,39 +908,33 @@ impl<'a> Ui<'a> {
         }
     }
 
-    /// Switch, 34 x 20 (`x` = its start). True on a click. Same look as `glass_toggle`.
+    /// Switch, 34 x 20 (`x` = its start). True when it flips: a click, or the thumb dragged past the middle.
     pub fn toggle(&mut self, x: f32, cy: f32, on: bool) -> bool {
-        self.lens_switch([x, cy - crate::widgets::ls(10.0), 34.0, 20.0], on, Self::SILVER_TRACK)
+        self.lens_switch([x, cy - crate::widgets::ls(10.0), 34.0, 20.0], on, None)
     }
 
-    /// The Settings window's larger switch, 46 x 26 (`x` = its start).
-    pub fn toggle_large(&mut self, x: f32, cy: f32, on: bool) -> bool {
-        self.lens_switch([x, cy - crate::widgets::ls(13.0), 46.0, 26.0], on, Self::SILVER_TRACK)
+    /// The Settings rows' larger one, 46 x 26. Keyed by a stable `id`: a scrolled row never takes over another row's travel.
+    pub fn toggle_large_id(&mut self, id: u64, x: f32, cy: f32, on: bool) -> bool {
+        self.lens_switch([x, cy - crate::widgets::ls(13.0), 46.0, 26.0], on, Some(id))
     }
 
-    /// The Start menu's switch, 36 x 20.
+    /// The Modes card's switch, 36 x 20.
     pub fn glass_toggle(&mut self, x: f32, cy: f32, on: bool) -> bool {
-        let track = self.t().track;
-        let off = [lighten(track, 0.06), track, lighten(track, -0.05)];
-        self.lens_switch([x, cy - crate::widgets::ls(10.0), 36.0, 20.0], on, off)
+        self.lens_switch([x, cy - crate::widgets::ls(10.0), 36.0, 20.0], on, None)
     }
 
-    const SILVER_TRACK: [Rgba; 3] = [[0.93, 0.94, 0.96, 0.96], [0.84, 0.85, 0.88, 0.95], [0.76, 0.77, 0.81, 0.95]];
-
-    /// Every switch: a smoky glass pill and a clear glass lens, taller than the pill, that slides over it and lights
-    /// a glowing core when on (accent underglow beneath). The lens eases across in ~0.2 s.
-    fn lens_switch(&mut self, r: [f32; 4], on: bool, off: [Rgba; 3]) -> bool {
-        // Keyed by place: a scrolled switch gets a new key and simply starts at rest.
-        let key = self.id_base ^ ((r[0].round() as i64 as u64) << 32) ^ (r[1].round() as i64 as u64) ^ 0x5717_c400;
+    /// A switch's eased travel 0..1 (~0.2 s); `held`: where the pointer holds it.
+    fn switch_travel(&mut self, key: u64, on: bool, held: Option<f32>) -> f32 {
         let target = if on { 1.0 } else { 0.0 };
         let now = std::time::Instant::now();
         let mut p = match self.input.anim.get(&key) {
+            _ if held.is_some() => held.unwrap_or(target),
             Some(&(v, at)) if !crate::motion::reduced() => v + (target - v) * (1.0 - (-now.duration_since(at).as_secs_f32().min(0.1) * 14.0).exp()),
             _ => target,
         };
         if (p - target).abs() < 0.004 {
             p = target;
-        } else {
+        } else if held.is_none() {
             self.moving = true;
         }
         // Bounded: scrolling makes new keys; a cleared switch just starts at rest.
@@ -699,6 +942,30 @@ impl<'a> Ui<'a> {
             self.input.anim.clear();
         }
         self.input.anim.insert(key, (p, now));
+        p
+    }
+
+    /// Every switch: a smoky glass pill and a clear glass lens, taller than the pill, that slides over it and lights
+    /// a glowing core when on (accent underglow beneath). The lens eases across in ~0.2 s.
+    /// Dragged, the thumb follows the pointer and the side it is let go on counts: back where it started changes nothing.
+    fn lens_switch(&mut self, r: [f32; 4], on: bool, id: Option<u64>) -> bool {
+        let track = self.t().track;
+        let off = [lighten(track, 0.06), track, lighten(track, -0.05)];
+        // Without an id it is keyed by place: a scrolled switch gets a new key and simply starts at rest.
+        let key = self.id_base ^ id.unwrap_or_else(|| ((r[0].round() as i64 as u64) << 32) ^ (r[1].round() as i64 as u64)) ^ 0x5717_c400;
+        let hit = [r[0] - 4.0, r[1] - r[3] * 0.25, r[2] + 8.0, r[3] * 1.5];
+        if self.enabled && self.input.press.is_some_and(|(x, y, b)| b == Button::Left && self.on(hit, (x, y))) {
+            self.input.active = Some(key);
+        }
+        let mut held = None;
+        if let (true, Some((x, ..))) = (self.input.active == Some(key), self.input.press_at) {
+            let dx = if self.rtl() { x - self.input.cursor.0 } else { self.input.cursor.0 - x };
+            self.input.dragged |= dx.abs() > 3.0;
+            if self.input.dragged {
+                held = Some((if on { 1.0 } else { 0.0 } + dx / (r[2] - r[3])).clamp(0.0, 1.0));
+            }
+        }
+        let p = self.switch_travel(key, on, held);
         let mix = |a: [f32; 4], b: [f32; 4]| [a[0] + (b[0] - a[0]) * p, a[1] + (b[1] - a[1]) * p, a[2] + (b[2] - a[2]) * p, a[3] + (b[3] - a[3]) * p];
         let rad = r[3] / 2.0;
         // On = the accent colour (any hue picked in Settings), shaded from lit top to deep bottom.
@@ -747,15 +1014,40 @@ impl<'a> Ui<'a> {
         self.quad(Quad::new(lx + lw * 0.22, ly + 2.5, lw * 0.56, 4.0, [1.0, 1.0, 1.0, 0.55]).radius(2.0).soft(1.5));
         self.quad(Quad::new(lx + lw * 0.3, ly + lh - 5.0, lw * 0.4, 2.5, [1.0, 1.0, 1.0, 0.3]).radius(1.25).soft(1.5));
         self.a11y_kind.set(Kind::Switch(on));
-        self.clicked([r[0] - 4.0, ly, r[2] + 8.0, lh])
+        // Asked every frame: it also counts the switch among the keyboard's stops.
+        let clicked = self.clicked(hit);
+        let flips = match held {
+            Some(h) if !self.input.down => {
+                // The tile or row under the switch must not take the end of a drag for a click.
+                self.input.release = None;
+                self.moving = true;
+                (h > 0.5) != on
+            }
+            Some(_) => false,
+            None => clicked,
+        };
+        if flips {
+            sfx::play(if on { Sfx::Off } else { Sfx::On });
+        }
+        flips
     }
 
     /// Horizontal slider, `value` 0..1. While dragged (or clicked, or wheeled by `step`), returns the new value.
     /// Right to left (`flip`), the value grows toward the left: `(right - cursor) / width`.
+    /// A field dragged in two directions (the colour picker's square): where the pointer is in `r`, 0..1 each way.
+    pub fn pad(&mut self, n: u64, r: [f32; 4]) -> Option<(f32, f32)> {
+        let id = self.id(n);
+        if self.enabled && self.input.press.is_some_and(|(x, y, b)| b == Button::Left && self.on(r, (x, y))) {
+            self.input.active = Some(id);
+        }
+        let (x, y) = self.input.cursor;
+        (self.input.active == Some(id)).then(|| (((x - r[0]) / r[2]).clamp(0.0, 1.0), ((y - r[1]) / r[3]).clamp(0.0, 1.0)))
+    }
+
     pub fn slider(&mut self, n: u64, r: [f32; 4], value: f32, color: Rgba, flip: bool, step: f32) -> Option<f32> {
         let id = self.id(n);
         let hit = [r[0] - 6.0, r[1] - 8.0, r[2] + 12.0, r[3] + 16.0];
-        if self.enabled && self.input.press.is_some_and(|(x, y, b)| b == Button::Left && inside(hit, (x, y))) {
+        if self.enabled && self.input.press.is_some_and(|(x, y, b)| b == Button::Left && self.on(hit, (x, y))) {
             self.input.active = Some(id);
         }
         let mut out = None;
@@ -787,6 +1079,10 @@ impl<'a> Ui<'a> {
         let k = 14.0;
         self.quad(Quad::new(kx - k / 2.0, cy - k / 2.0 + 1.0, k, k, [0.0, 0.0, 0.0, 0.3]).radius(k / 2.0).soft(3.0));
         self.quad(Quad::new(kx - k / 2.0, cy - k / 2.0, k, k, self.t().text).radius(k / 2.0));
+        // One note per tenth, not per pixel.
+        if (v * 10.0) as u8 != (value * 10.0) as u8 {
+            sfx::play(Sfx::Level((v * 100.0) as u8));
+        }
         out.filter(|o| (o - value).abs() > 1e-4)
     }
 
@@ -823,6 +1119,20 @@ impl<'a> Ui<'a> {
         self.quad(Quad::new(r[0], r[1], r[2], r[3], if hover { hover_c } else { track }).radius(6.0));
         self.text(text, size, 600, x0 + 8.0, cy, text_c);
         (r, self.clicked(r))
+    }
+
+    /// A side bar's tile is too narrow for a mark and its figure in a row: the figure goes under the mark. Draws `value`
+    /// and gives the centre for a 16 px mark, or None when the tile keeps its row.
+    pub fn stacked(&mut self, r: [f32; 4], span: super::Span, value: &str, color: Rgba) -> Option<(f32, f32)> {
+        if span != super::Span::One || !self.cx.settings.side() {
+            return None;
+        }
+        let (cy, w) = (r[1] + r[3] / 2.0, r[2] - 4.0);
+        let small = self.cx.size.small;
+        // A long figure gets smaller before it is cut.
+        let size = (small * w / self.measure(value, small, 600).max(1.0)).clamp(small * 0.8, small);
+        self.label_ltr(value, size, 600, r[0] + 2.0, w, cy + super::ls(8.0), Align::Center, color);
+        Some((r[0] + r[2] / 2.0, cy - super::ls(6.0)))
     }
 
     /// `Sparkline`: an area chart (the newest sample at the right, never mirrored: time runs left to right like the
@@ -895,11 +1205,44 @@ impl<'a> Ui<'a> {
             // Thin scroll thumb at the reading end.
             let th = (r[3] * r[3] / content_h).max(16.0);
             let ty = r[1] + (r[3] - th) * off / max;
-            let x = if self.rtl() { r[0] + 1.0 } else { r[0] + r[2] - 3.0 };
+            // The thumb can be dragged: pressed on it (a few px around), the list follows the pointer until release.
+            let grab_box = [if self.rtl() { r[0] } else { r[0] + r[2] - 10.0 }, ty - 4.0, 10.0, th + 8.0];
+            let grab_key = id ^ 0x7b_ad_6e;
+            let dragging = match self.input.press_at {
+                Some((px, py, Button::Left)) if self.enabled && self.input.down => match self.input.scroll.get(&grab_key) {
+                    Some(&g) => Some(g),
+                    None if inside(grab_box, (px, py)) => Some(*self.input.scroll.entry(grab_key).or_insert((py - ty).clamp(0.0, th))),
+                    None => None,
+                },
+                _ => None,
+            };
+            let ty = match dragging {
+                Some(grab) => {
+                    let to = ((self.input.cursor.1 - grab - r[1]) / (r[3] - th).max(1.0) * max).clamp(0.0, max);
+                    self.input.scroll.insert(id, to);
+                    self.input.anim.insert(key, (to, now));
+                    self.moving = true;
+                    r[1] + (r[3] - th) * to / max
+                }
+                None => {
+                    self.input.scroll.remove(&grab_key);
+                    ty
+                }
+            };
+            let wide = dragging.is_some() || (self.enabled && inside(grab_box, self.input.cursor));
+            let w = if wide { 4.0 } else { 2.0 };
+            let x = if self.rtl() { r[0] + 1.0 } else { r[0] + r[2] - 1.0 - w };
             let c = self.t().track;
-            self.quad(Quad::new(x, ty, 2.0, th, c).radius(1.0));
+            self.quad(Quad::new(x, ty, w, th, if wide { with_alpha(self.t().text, 0.45) } else { c }).radius(w / 2.0));
         }
         out
+    }
+
+    /// Scroll list `n` to `offset` (clamped to the valid range on its next paint).
+    pub fn scroll_to(&mut self, n: u64, offset: f32) {
+        let id = self.id(n);
+        self.input.scroll.insert(id, offset);
+        self.moving = true;
     }
 
     /// A one-line text field showing `text` (or the placeholder); `caret` = focused, with its caret and selection.
@@ -944,9 +1287,9 @@ impl<'a> Ui<'a> {
         };
         let x_of = |ui: &mut Ui, l: f32, i: usize| if rtl_text { l + full - off(ui, i) } else { l + off(ui, i) };
         // Pointer: a press in the field places the caret, holding it down drags the selection's end.
-        let press = self.input.press.filter(|&(x, y, b)| self.enabled && b == Button::Left && inside(r, (x, y)));
+        let press = self.input.press.filter(|&(x, y, b)| self.enabled && b == Button::Left && self.on(r, (x, y)));
         // A drag goes on past the field's ends.
-        let drag = press.is_none() && self.enabled && self.input.down && self.input.press_at.is_some_and(|(x, y, b)| b == Button::Left && inside(r, (x, y)));
+        let drag = press.is_none() && self.enabled && self.input.down && self.input.press_at.is_some_and(|(x, y, b)| b == Button::Left && self.on(r, (x, y)));
         if let Some(px) = press.map(|p| p.0).or(drag.then_some(self.input.cursor.0)) {
             let l = left(self, caret.at);
             let target = if rtl_text { l + full - px } else { px - l };
@@ -974,8 +1317,190 @@ impl<'a> Ui<'a> {
             } else {
                 ui.text(text, size, 400, l, cy, text_c);
             }
-            let x = x_of(ui, l, caret.at).clamp(r[0], r[0] + r[2] - CARET_WIDTH);
-            ui.quad(Quad::new(x, cy - size * 0.6, CARET_WIDTH, size * 1.2, accent));
+            let x = caret_x(x_of(ui, l, caret.at), r[0], r[2]);
+            ui.quad(Quad::new(x, cy - size * 0.6, 1.5, size * 1.2, accent));
         });
+    }
+}
+
+/// A caret kept inside its field. Not `clamp`: a card's first frame can be too narrow for its view, the field's width
+/// is then negative, and `clamp` panics on it.
+pub fn caret_x(x: f32, left: f32, width: f32) -> f32 {
+    x.min(left + width - 1.5).max(left)
+}
+
+#[cfg(test)]
+mod caret_bounds {
+    #[test]
+    fn a_field_with_no_room_keeps_its_caret_at_the_start() {
+        assert_eq!(super::caret_x(405.0, 405.0, -116.0), 405.0);
+        assert_eq!(super::caret_x(50.0, 10.0, 100.0), 50.0);
+        assert_eq!(super::caret_x(500.0, 10.0, 100.0), 108.5);
+        assert_eq!(super::caret_x(0.0, 10.0, 100.0), 10.0);
+    }
+}
+
+#[cfg(test)]
+mod legacy_icons {
+    #[test]
+    fn every_legacy_glyph_has_its_lucide_icon() {
+        for g in (0xE700u32..0xF900).filter_map(char::from_u32) {
+            if let Some(name) = super::lucide_for(g) {
+                assert!(crate::ui::lucide::ICONS.iter().any(|(n, _)| *n == name), "{name} is not in ui::lucide");
+                assert!(crate::ui::icons::lucide_mips(name).is_some(), "{name} does not rasterize");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod pointer {
+    use super::*;
+
+    #[test]
+    fn a_card_comes_out_of_its_button_and_lets_go() {
+        let (from, full) = ([400.0, 300.0, 100.0, 40.0], [250.0, 90.0, 400.0, 200.0]);
+        let at = |t: f32| Card::grown(from, full, t);
+        // Inside its button, then in its place, let go and whole.
+        let first = at(0.0).rect;
+        assert!(first[0] >= from[0] && first[1] >= from[1] && first[0] + first[2] <= from[0] + from[2] && first[1] + first[3] <= from[1] + from[3]);
+        assert_eq!(at(1.0), Card::still(full, 1.0));
+        assert!(at(0.0).neck.1 > 40.0 && at(0.9).neck.1 == 0.0);
+        // Always growing, the neck always thinning, no jump at the end, nothing on it before it is half out.
+        for i in 0..100 {
+            let (a, b) = (at(i as f32 / 100.0), at((i + 1) as f32 / 100.0));
+            assert!(b.rect[2] >= a.rect[2] && b.rect[3] >= a.rect[3] && b.rect[1] <= a.rect[1] + 1e-3 && b.neck.1 <= a.neck.1);
+        }
+        assert!((0..4).all(|k| (at(0.999).rect[k] - full[k]).abs() < 0.1));
+        assert!(Card::content(0.4) == 0.0 && at(0.4).rect[3] > full[3] * 0.7 && Card::content(1.0) == 1.0);
+        // Both ways, in the time they say.
+        let mut t = 0.0;
+        assert!((29..=30).contains(&(0..).take_while(|_| card_step(&mut t, true, 0.01)).count()));
+        assert!((19..=20).contains(&(0..).take_while(|_| card_step(&mut t, false, 0.01)).count()));
+    }
+    use crate::i18n::Lang;
+
+    struct Fixed;
+    impl Measure for Fixed {
+        fn measure(&mut self, _: &str, _: lucent_render::TextStyle) -> [f32; 2] {
+            [49.0, 16.0]
+        }
+        fn has_icons(&self) -> bool {
+            true
+        }
+    }
+
+    pub(crate) fn with_ui<T>(input: &mut Input, lang: Lang, f: impl FnOnce(&mut Ui) -> T) -> T {
+        with_data(input, lang, &crate::widgets::Data::default(), &mut Vec::new(), f)
+    }
+
+    /// `with_ui` over `data`, keeping what the frame asked for in `acts`.
+    pub(crate) fn with_data<T>(input: &mut Input, lang: Lang, data: &crate::widgets::Data, acts: &mut Vec<Act>, f: impl FnOnce(&mut Ui) -> T) -> T {
+        let parts = crate::widgets::CxParts {
+            settings: &Default::default(),
+            theme: &crate::ui::theme::theme("dark", ""),
+            size: &crate::ui::theme::size("medium"),
+            lang,
+            now: chrono::Local::now(),
+            card_radius: 14.0,
+            icons: &Default::default(),
+            pictures: &Default::default(),
+        };
+        let cx = parts.cx(data, "media");
+        let mut p = Painter::new(1.0, (400.0, 400.0));
+        let out = f(&mut Ui::new(&mut p, &mut Fixed, input, acts, &cx, 1.0));
+        input.end_frame();
+        out
+    }
+
+    /// Press at `path[0]`, go through the rest, let go: (the switch flipped, the tile around it was clicked).
+    fn drag(lang: Lang, on: bool, path: &[f32]) -> (bool, bool) {
+        let mut input = Input::default();
+        let frame = |input: &mut Input| with_ui(input, lang, |ui| (ui.toggle(100.0, 50.0, on), ui.clicked([0.0, 0.0, 300.0, 100.0])));
+        input.pointer_down(Button::Left, (path[0], 50.0));
+        assert!(!frame(&mut input).0);
+        for x in path {
+            input.cursor = (*x, 50.0);
+            assert!(!frame(&mut input).0, "nothing flips before the release");
+        }
+        input.pointer_up(Button::Left, (path[path.len() - 1], 50.0));
+        frame(&mut input)
+    }
+
+    #[test]
+    fn a_switch_flips_on_a_click_or_a_full_drag_and_a_drag_back_cancels() {
+        // Off, the thumb is at the start (x 100..120); a click flips, from either end.
+        assert!(drag(Lang::En, false, &[110.0]).0 && drag(Lang::En, true, &[110.0]).0);
+        assert_eq!(drag(Lang::En, false, &[110.0, 126.0]), (true, false));
+        assert_eq!(drag(Lang::En, false, &[110.0, 126.0, 110.0]), (false, false), "back to the start: off stays off");
+        assert_eq!(drag(Lang::En, true, &[124.0, 106.0]), (true, false));
+        assert_eq!(drag(Lang::En, true, &[124.0, 140.0]), (false, false), "on, pulled further on");
+        // Right to left, on is at the left end.
+        assert_eq!(drag(Lang::Ar, false, &[124.0, 106.0]), (true, false));
+        assert_eq!(drag(Lang::Ar, true, &[110.0, 106.0]), (false, false));
+    }
+
+    #[test]
+    fn the_scroll_thumb_drags_the_list() {
+        // A 100 px pane over 400 px of content: the thumb is 25 px tall, at x 197..199, and 300 px of scroll.
+        let mut input = Input::default();
+        let frame = |input: &mut Input| with_ui(input, Lang::En, |ui| ui.scroll(1, [0.0, 0.0, 200.0, 100.0], 400.0, |_, off| off));
+        assert_eq!(frame(&mut input), 0.0);
+        input.pointer_down(Button::Left, (196.0, 10.0));
+        frame(&mut input);
+        // Down by half of the free track (75 px): half of the scroll.
+        input.cursor = (150.0, 10.0 + 37.5);
+        frame(&mut input);
+        assert_eq!(frame(&mut input), 150.0, "the pointer may leave the strip while held");
+        input.pointer_up(Button::Left, (150.0, 47.5));
+        frame(&mut input);
+        // A press away from the thumb does not scroll.
+        input.pointer_down(Button::Left, (196.0, 95.0));
+        input.cursor = (196.0, 10.0);
+        frame(&mut input);
+        assert_eq!(frame(&mut input), 150.0);
+    }
+
+    #[test]
+    fn a_hovered_error_text_scrolls_inside_its_box() {
+        let mut input = Input::default();
+        let parts = crate::widgets::CxParts {
+            settings: &Default::default(),
+            theme: &crate::ui::theme::theme("dark", ""),
+            size: &crate::ui::theme::size("medium"),
+            lang: Lang::En,
+            now: chrono::Local::now(),
+            card_radius: 14.0,
+            icons: &Default::default(),
+            pictures: &Default::default(),
+        };
+        let data = crate::widgets::Data::default();
+        let cx = parts.cx(&data, "media");
+        let mut acts = Vec::new();
+        // Fixed meets every string at 49 px: wider than 30 px, narrower than 100 px.
+        let mut paint = |input: &mut Input, w: f32, hovered: bool| {
+            let mut p = crate::ui::paint::Painter::new(1.0, (400.0, 400.0));
+            let mut fixed = Fixed;
+            let mut ui = Ui::new(&mut p, &mut fixed, input, &mut acts, &cx, 1.0);
+            let ran = ui.marquee("MiniMax subscription key is invalid or expired (use an M Plan key)", 11.0, 400, 10.0, w, 20.0, [1.0; 4], hovered);
+            (ran, ui.moving, p.texts.iter().map(|t| (t.x, t.clip)).collect::<Vec<_>>())
+        };
+        // Not hovered, or fits: the caller keeps its plain ellipsized label.
+        assert_eq!(paint(&mut input, 30.0, false).0, false);
+        assert_eq!(paint(&mut input, 100.0, true).0, false);
+        // Hovered and too long: two copies (the second one a loop later), clipped to the 30 px box, redrawn every frame.
+        let (ran, moving, texts) = paint(&mut input, 30.0, true);
+        assert!(ran && moving);
+        assert_eq!(texts.len(), 2);
+        assert_eq!(texts[0], (10.0, [10.0, 9.0, 40.0, 33.0]));
+        assert_eq!(texts[1].0, 10.0 + 49.0 + 28.0);
+        // Time passes (2 s at 34 px/s = 68 px into the 77 px cycle): the text has moved left and loops.
+        let key = 0x6d61_7271_5f71_7565u64;
+        input.anim.insert(key, (2.0, std::time::Instant::now()));
+        let (_, _, later) = paint(&mut input, 30.0, true);
+        assert!(later[0].0 < -50.0, "moved left by ~68 px: {}", later[0].0);
+        // Pointer leaves: the ticker state is dropped and the plain label returns on the next frame.
+        assert_eq!(paint(&mut input, 30.0, false).0, false);
+        assert!(!input.anim.contains_key(&key));
     }
 }

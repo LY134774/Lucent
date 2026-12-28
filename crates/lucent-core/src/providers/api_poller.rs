@@ -6,7 +6,8 @@
 //! sent to the webviews.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, NaiveDate, TimeZone, Timelike, Utc};
 use once_cell::sync::Lazy;
@@ -21,7 +22,7 @@ use crate::storage::secrets;
 use crate::storage::settings::Settings;
 
 pub const PROVIDERS: &[&str] = &[
-    "claude", "chatgpt", "gemini", "antigravity", "grok", "deepseek", "glm", "stripe", "polar", "dodo", "datafast", "gmail", "x",
+    "claude", "chatgpt", "gemini", "antigravity", "grok", "deepseek", "glm", "minimax", "stripe", "polar", "dodo", "datafast", "gmail", "x",
     "youtube", "instagram", "tiktok", "github", "leetcode", "api_counter", "weather", "calendar", "prayer",
 ];
 
@@ -147,18 +148,45 @@ fn usage_tier(key: &str, label: &str, used: Option<f64>, reset: Option<String>, 
 }
 
 fn parse_claude_usage(v: &Value) -> Value {
+    const WEEK: f64 = 7.0 * 86400.0;
     let mut tiers = Vec::new();
     for (key, label) in [("five_hour", "Session"), ("seven_day", "Weekly"), ("seven_day_opus", "Opus")] {
         if let Some(t) = v.get(key).filter(|t| !t.is_null()) {
             let pct = t.get("utilization").and_then(num);
             let resets = t.get("resets_at").and_then(|r| r.as_str()).map(String::from);
-            let window = if key == "five_hour" { 5.0 * 3600.0 } else { 7.0 * 86400.0 };
+            let window = if key == "five_hour" { 5.0 * 3600.0 } else { WEEK };
             tiers.push(usage_tier(key, label, pct, resets, Some(window)));
-        } else if key == "seven_day_opus" {
-            tiers.push(usage_tier(key, label, None, None, Some(7.0 * 86400.0)));
         }
     }
-    json!({ "provider": "Claude", "plan": Value::Null, "tiers": tiers })
+    // The weekly limit of one model is an entry of `limits` that names the model.
+    for limit in v.get("limits").and_then(Value::as_array).into_iter().flatten() {
+        if limit.get("kind").and_then(Value::as_str) != Some("weekly_scoped") {
+            continue;
+        }
+        let Some(model) = path(limit, "scope.model.display_name").and_then(Value::as_str) else { continue };
+        let resets = limit.get("resets_at").and_then(Value::as_str).map(String::from);
+        tiers.push(usage_tier(&format!("weekly_scoped:{}", model.to_lowercase()), model, limit.get("percent").and_then(num), resets, Some(WEEK)));
+    }
+    json!({ "provider": "Claude", "plan": home_file(".claude/.credentials.json").and_then(|c| claude_plan(&c)), "tiers": tiers })
+}
+
+/// The plan named in Claude Code's sign-in (`claudeAiOauth.subscriptionType`: « pro », « max »…), with Max's 5x / 20x
+/// from its rate-limit tier. Pure.
+fn claude_plan(credentials: &Value) -> Option<String> {
+    let o = credentials.get("claudeAiOauth")?;
+    let mut name = match o.get("subscriptionType")?.as_str()? {
+        "pro" => "Pro".to_string(),
+        "max" => "Max".to_string(),
+        "team" => "Team".to_string(),
+        "enterprise" => "Enterprise".to_string(),
+        other => other.to_string(),
+    };
+    match o.get("rateLimitTier").and_then(Value::as_str) {
+        Some(t) if t.ends_with("_20x") => name.push_str(" 20x"),
+        Some(t) if t.ends_with("_5x") => name.push_str(" 5x"),
+        _ => {}
+    }
+    Some(name)
 }
 
 async fn claude_oauth_usage(token: &str) -> R<Value> {
@@ -231,9 +259,18 @@ async fn fetch_chatgpt(ctx: &Ctx) -> R<Outcome> {
         req = req.header("ChatGPT-Account-Id", account);
     }
     let v = send_json(req).await?;
+    let tiers = chatgpt_tiers(&v);
+    if tiers.is_empty() {
+        return Err("usage response contained no rate-limit windows".into());
+    }
+    let plan = v.get("plan_type").and_then(|p| p.as_str()).map(String::from);
+    Ok(Outcome::Data(json!({ "provider": "ChatGPT", "plan": plan, "tiers": tiers })))
+}
+
+fn chatgpt_tiers(v: &Value) -> Vec<Value> {
     let mut tiers = Vec::new();
-    for key in ["primary_window", "secondary_window"] {
-        let Some(w) = path(&v, &format!("rate_limit.{key}")).filter(|w| !w.is_null()) else { continue };
+    for field in ["primary_window", "secondary_window"] {
+        let Some(w) = path(v, &format!("rate_limit.{field}")).filter(|w| !w.is_null()) else { continue };
         let pct = w.get("used_percent").and_then(num);
         let window = w.get("limit_window_seconds").and_then(num);
         let reset = w
@@ -245,19 +282,17 @@ async fn fetch_chatgpt(ctx: &Ctx) -> R<Outcome> {
                     .and_then(num)
                     .map(|s| (Utc::now() + ChronoDuration::seconds(s as i64)).to_rfc3339())
             });
-        let label = match window {
-            Some(s) if s >= 6.0 * 86400.0 => "Weekly",
-            Some(s) if s <= 6.0 * 3600.0 => "5h",
-            _ if key == "primary_window" => "5h",
-            _ => "Weekly",
+        // Widgets and alerts name a tier by its key, so the key goes by the window's length: some plans have only a
+        // weekly limit, sent as the primary window.
+        let weekly = match window {
+            Some(s) if s >= 6.0 * 86400.0 => true,
+            Some(s) if s <= 6.0 * 3600.0 => false,
+            _ => field == "secondary_window",
         };
+        let (key, label) = if weekly { ("secondary_window", "Weekly") } else { ("primary_window", "5h") };
         tiers.push(usage_tier(key, label, pct, reset, window));
     }
-    if tiers.is_empty() {
-        return Err("usage response contained no rate-limit windows".into());
-    }
-    let plan = v.get("plan_type").and_then(|p| p.as_str()).map(String::from);
-    Ok(Outcome::Data(json!({ "provider": "ChatGPT", "plan": plan, "tiers": tiers })))
+    tiers
 }
 
 const GEMINI_NO_PROJECT: &str = "Google has not set up Gemini Code Assist for this account yet: run `gemini` once and send it a message, then refresh. Work or school accounts also need a Google Cloud project id (paste it below).";
@@ -429,13 +464,87 @@ async fn fetch_glm(ctx: &Ctx) -> R<Outcome> {
     Ok(Outcome::Data(json!({ "provider": "GLM", "plan": plan, "tiers": tiers })))
 }
 
+fn minimax_percent(v: Option<&Value>) -> Option<f64> {
+    let p = match v? {
+        Value::Number(n) => n.as_f64()?,
+        Value::String(s) => s.trim().trim_end_matches('%').trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    p.is_finite().then_some(p)
+}
+
+fn epoch_ms_to_iso(ms: Option<f64>) -> Option<String> {
+    let ms = ms.filter(|v| v.is_finite() && *v > 0.0)?;
+    Utc.timestamp_millis_opt(ms as i64).single().map(|d| d.to_rfc3339())
+}
+
+/// MiniMax M Plan / Token Plan quota (`remains_percent`: percentages are what was used, `status == 3` means the
+/// window does not apply to this plan). Pure.
+fn parse_minimax_usage(v: &Value) -> R<Value> {
+    let base = v.get("base_resp").ok_or("MiniMax response missing base_resp")?;
+    let code = base.get("status_code").and_then(num).ok_or("MiniMax response missing base_resp.status_code")? as i64;
+    if code != 0 {
+        return Err(accounts::minimax_error(code));
+    }
+    let rows = v.get("model_remains").and_then(Value::as_array).ok_or("MiniMax response has no model_remains")?;
+    let row = rows
+        .iter()
+        .find(|r| r.get("model_name").and_then(Value::as_str) == Some("general"))
+        .or_else(|| rows.first())
+        .ok_or("MiniMax response has no quota row")?;
+    let present = |key: &str| row.get(key).is_some_and(|x| !x.is_null());
+    let status = |key: &str| row.get(key).and_then(num).map(|n| n as i64);
+    let mut tiers = Vec::new();
+    let interval_status = status("current_interval_status");
+    if interval_status != Some(3) && (interval_status.is_some() || present("current_interval_used_percent") || present("end_time")) {
+        tiers.push(usage_tier(
+            "tokens",
+            "5h",
+            minimax_percent(row.get("current_interval_used_percent")),
+            epoch_ms_to_iso(row.get("end_time").and_then(num)),
+            Some(5.0 * 3600.0),
+        ));
+    }
+    let weekly_status = status("current_weekly_status");
+    if weekly_status != Some(3) && (weekly_status.is_some() || present("current_weekly_used_percent") || present("weekly_end_time")) {
+        tiers.push(usage_tier(
+            "weekly",
+            "Weekly",
+            minimax_percent(row.get("current_weekly_used_percent")),
+            epoch_ms_to_iso(row.get("weekly_end_time").and_then(num)),
+            Some(7.0 * 86400.0),
+        ));
+    }
+    if tiers.is_empty() {
+        return Err("MiniMax response has no active quota window".into());
+    }
+    Ok(json!({ "provider": "MiniMax", "plan": Value::Null, "tiers": tiers }))
+}
+
+async fn fetch_minimax(ctx: &Ctx) -> R<Outcome> {
+    let Some(key) = ctx.secret("minimax_api_key") else {
+        return Ok(Outcome::Unconfigured("Add a MiniMax M Plan subscription key in Settings › Accounts".into()));
+    };
+    let base = accounts::minimax_base(&ctx.settings.providers.minimax_region);
+    let url = format!("{base}/backend/account/token_plan/remains_percent");
+    let resp = CLIENT.get(&url).bearer_auth(key).send().await.map_err(|e| format!("network error: {e}"))?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_str(&text).map_err(|_| format!("HTTP {status}: invalid MiniMax response"))?;
+    match parse_minimax_usage(&v) {
+        Ok(data) if (200..300).contains(&status) => Ok(Outcome::Data(data)),
+        Ok(_) => Err(format!("HTTP {status}")),
+        Err(e) => Err(e),
+    }
+}
+
 /// A CLI that prints its own quota (`Usage::CliJson`): run it signed in as the user, parse stdout. No token is read.
 async fn fetch_cli_json(ctx: &Ctx, p: &'static accounts::AiProvider, args: &'static [&'static str], parse: fn(&Value) -> R<Value>) -> R<Outcome> {
     if !ctx.settings.providers.use_local_cli_credentials {
         return Ok(Outcome::Unconfigured(format!("Turn on « Use local CLI credentials » in Settings › Accounts to read {}'s quota", p.name)));
     }
     let Some(exe) = accounts::find_cli(p.id) else {
-        return Ok(Outcome::Unconfigured(format!("Install the official {} CLI and sign in with it", p.name)));
+        return Ok(Outcome::Unconfigured(format!("Sign in with {} in Settings › Accounts", p.name)));
     };
     let (ok, out) = tokio::task::spawn_blocking(move || accounts::run_cli(&exe, args, Duration::from_secs(90)))
         .await
@@ -1218,6 +1327,10 @@ fn simulate(id: &str, settings: &Settings) -> Option<Value> {
             tier("tokens", "5h", 24.0 + 10.0 * wave(2000.0, 0.0), sim_reset(4), Some(18000.0)),
             tier("mcp", "MCP", 12.0, Some((Utc::now() + ChronoDuration::days(12)).to_rfc3339()), None),
         ]}),
+        "minimax" => json!({ "provider": "MiniMax", "plan": Value::Null, "tiers": [
+            tier("tokens", "5h", 28.0 + 11.0 * wave(2200.0, 0.0), sim_reset(3), Some(18000.0)),
+            tier("weekly", "Weekly", 44.0, Some((Utc::now() + ChronoDuration::days(4)).to_rfc3339()), Some(604800.0)),
+        ]}),
         "stripe" => sim_revenue("Stripe", 3012.0, goal),
         "polar" => sim_revenue("Polar", 8551.0, goal),
         "dodo" => sim_revenue("Dodo Payments", 1180.0, goal),
@@ -1287,6 +1400,7 @@ async fn fetch_one(ctx: &Ctx, id: &str) -> R<Outcome> {
                 "grok" => fetch_grok(ctx).await,
                 "deepseek" => fetch_deepseek(ctx).await,
                 "glm" => fetch_glm(ctx).await,
+                "minimax" => fetch_minimax(ctx).await,
                 other => Err(format!("no usage flow for '{other}'")),
             },
         };
@@ -1403,12 +1517,55 @@ async fn refresh_impl(app: &HostRef, id: &str, manual: bool) -> ProviderResult {
 /// lucent a polite API citizen.
 pub async fn refresh_all(app: &HostRef) {
     for id in PROVIDERS {
-        refresh(app, id).await;
+        if *id == "weather" {
+            refresh_weather(app).await;
+        } else {
+            refresh(app, id).await;
+        }
     }
 }
 
-/// The poll loop: every provider now, then each `pollMinutes` (weather every 30 min). Runs forever on the caller's
-/// Tokio runtime (Tauri's async runtime, or the native app's own).
+/// A weather widget is on screen. The Tauri app never says, so there it always counts as shown.
+static WEATHER_SHOWN: AtomicBool = AtomicBool::new(true);
+
+/// The place last asked for and when to ask again. Held while asking, so two callers never ask twice.
+static WEATHER_NEXT: tokio::sync::Mutex<Option<(String, Instant)>> = tokio::sync::Mutex::const_new(None);
+
+/// Whether a weather widget is on screen: without one the poller never asks Open-Meteo.
+pub fn set_weather_shown(shown: bool) {
+    WEATHER_SHOWN.store(shown, Ordering::Relaxed);
+}
+
+/// A weather widget just came on screen: the last known weather at once, then a fresh one if it is due.
+pub async fn show_weather(app: HostRef) {
+    let known = CACHE.lock().get("weather").cloned().or_else(|| {
+        let data = serde_json::from_str(&app.db().kv_get(WEATHER_CACHE_KEY)?).ok()?;
+        Some(ProviderResult::new("weather", "refreshing", Some(data), None))
+    });
+    if let Some(known) = known {
+        app.emit("provider:update", serde_json::to_value(&known).unwrap_or_default());
+    }
+    refresh_weather(&app).await;
+}
+
+/// Weather has a default city, so unlike the other providers it is always configured: it waits for a widget on screen,
+/// then for a new place or a 30-minute-old answer.
+async fn refresh_weather(app: &HostRef) {
+    let mut last = WEATHER_NEXT.lock().await;
+    let s = app.settings();
+    let p = &s.providers;
+    let place = format!("{:?}", (&p.weather_city, p.weather_latitude, p.weather_longitude, p.weather_fahrenheit, s.simulation));
+    let fresh = last.as_ref().is_some_and(|(asked, next)| *asked == place && Instant::now() < *next);
+    if fresh || !WEATHER_SHOWN.load(Ordering::Relaxed) {
+        return;
+    }
+    // A failed ask (the PC started before its Wi-Fi) comes back at the pace of the other providers.
+    let minutes = if refresh(app, "weather").await.status == "ok" { 30 } else { p.poll_minutes.clamp(1, 30) };
+    *last = Some((place, Instant::now() + Duration::from_secs(60 * minutes as u64)));
+}
+
+/// The poll loop: every provider now, then each `pollMinutes` (weather every 30 min, while a widget shows it). Runs
+/// forever on the caller's Tokio runtime (Tauri's async runtime, or the native app's own).
 pub async fn run(app: HostRef) {
     {
         let mut minute: u64 = 0;
@@ -1423,10 +1580,64 @@ pub async fn run(app: HostRef) {
             // Simulation refreshes every minute so drifting values exercise the automations.
             if simulation || minute % poll == 0 {
                 refresh_all(&app).await;
-            } else if minute % 30 == 0 {
-                refresh(&app, "weather").await;
+            } else {
+                refresh_weather(&app).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod weather_tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::events::EventSink;
+    use crate::host::SimpleHost;
+    use crate::storage::db::Db;
+
+    /// The status of every weather answer sent to the widgets.
+    #[derive(Default)]
+    struct Seen(Mutex<Vec<String>>);
+
+    impl EventSink for Seen {
+        fn emit(&self, _: &str, v: Value) {
+            if v["id"] == "weather" {
+                self.0.lock().push(v["status"].as_str().unwrap().into());
+            }
+        }
+        fn emit_to(&self, _: &str, _: &str, _: Value) {}
+    }
+
+    /// Simulation takes the same decision and never touches the network.
+    #[test]
+    fn weather_is_asked_only_for_a_widget_on_screen() {
+        let seen = Arc::new(Seen::default());
+        let db = Db::open_file(":memory:".as_ref()).unwrap();
+        db.kv_set(WEATHER_CACHE_KEY, "{}").unwrap();
+        let settings = parking_lot::RwLock::new(Settings { simulation: true, ..Settings::default() });
+        let host: HostRef = Arc::new(SimpleHost { db, settings, sink: seen.clone() });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let poll = || {
+            rt.block_on(refresh_all(&host));
+            std::mem::take(&mut *seen.0.lock())
+        };
+        let age = || rt.block_on(WEATHER_NEXT.lock()).as_mut().unwrap().1 = Instant::now();
+
+        set_weather_shown(false);
+        assert!(poll().is_empty(), "no widget on screen");
+        set_weather_shown(true);
+        rt.block_on(show_weather(host.clone()));
+        assert_eq!(poll(), ["refreshing", "simulated"], "the last known weather, then a single ask");
+        age();
+        assert_eq!(poll(), ["simulated"], "the answer is old");
+        let mut s = host.settings();
+        s.providers.weather_city = "Oslo".into();
+        host.set_settings(s);
+        assert_eq!(poll(), ["simulated"], "another place: at once");
+        age();
+        set_weather_shown(false);
+        assert!(poll().is_empty(), "the widget left");
     }
 }
 
@@ -1455,7 +1666,39 @@ mod quota_reset_tests {
         assert_eq!(tiers[0]["usageMissing"], true);
         assert_eq!(tiers[1]["percent"], 0.0);
         assert!(tiers[1].get("usageMissing").is_none());
-        assert_eq!(tiers[2]["usageMissing"], true);
+    }
+
+    fn names(tiers: &[Value]) -> Vec<(&str, &str, f64)> {
+        tiers.iter().map(|t| (t["key"].as_str().unwrap(), t["label"].as_str().unwrap(), t["percent"].as_f64().unwrap())).collect()
+    }
+
+    #[test]
+    fn claude_shows_the_limits_the_plan_has() {
+        let data = parse_claude_usage(&json!({
+            "five_hour": null,
+            "seven_day": {"utilization": 78, "resets_at": "2026-12-26T00:00:00Z"},
+            "seven_day_opus": null,
+            "limits": [
+                {"kind": "weekly_all", "percent": 78, "scope": null},
+                {"kind": "weekly_scoped", "percent": 55, "resets_at": "2026-12-26T00:00:00Z", "scope": {"model": {"display_name": "Fable"}}}
+            ]
+        }));
+        let tiers = data["tiers"].as_array().unwrap();
+        assert_eq!(names(tiers), [("seven_day", "Weekly", 78.0), ("weekly_scoped:fable", "Fable", 55.0)]);
+        assert_eq!(tiers[1]["resetsAt"], "2026-12-26T00:00:00Z");
+
+        let opus = parse_claude_usage(&json!({"seven_day_opus": {"utilization": 31}}));
+        assert_eq!(names(opus["tiers"].as_array().unwrap()), [("seven_day_opus", "Opus", 31.0)]);
+    }
+
+    #[test]
+    fn a_chatgpt_limit_is_named_by_its_length() {
+        let window = |percent: f64, seconds: u32| json!({"used_percent": percent, "limit_window_seconds": seconds});
+        let tiers = |primary: Value, secondary: Value| chatgpt_tiers(&json!({"rate_limit": {"primary_window": primary, "secondary_window": secondary}}));
+        assert_eq!(names(&tiers(window(72.0, 604800), Value::Null)), [("secondary_window", "Weekly", 72.0)]);
+        assert_eq!(names(&tiers(window(38.0, 18000), window(54.0, 604800))), [("primary_window", "5h", 38.0), ("secondary_window", "Weekly", 54.0)]);
+        // No length given: by position, as before.
+        assert_eq!(names(&tiers(json!({"used_percent": 1}), json!({"used_percent": 2}))), [("primary_window", "5h", 1.0), ("secondary_window", "Weekly", 2.0)]);
     }
 
     #[test]
@@ -1511,5 +1754,85 @@ mod gemini_tests {
         assert_eq!(gemini_error(raw), GEMINI_NO_PROJECT);
         assert!(gemini_error("HTTP 401: x".into()).contains("Sign in"));
         assert_eq!(gemini_error("network error: x".into()), "network error: x");
+    }
+}
+
+#[cfg(test)]
+mod claude_plan_tests {
+    use super::claude_plan;
+    use serde_json::json;
+
+    #[test]
+    fn the_plan_comes_from_claude_codes_sign_in() {
+        let c = |sub: &str, tier: &str| json!({ "claudeAiOauth": { "subscriptionType": sub, "rateLimitTier": tier } });
+        assert_eq!(claude_plan(&c("pro", "default_claude_ai")).as_deref(), Some("Pro"));
+        assert_eq!(claude_plan(&c("max", "default_claude_max_20x")).as_deref(), Some("Max 20x"));
+        assert_eq!(claude_plan(&c("max", "default_claude_max_5x")).as_deref(), Some("Max 5x"));
+        assert_eq!(claude_plan(&json!({})), None);
+    }
+}
+
+#[cfg(test)]
+mod minimax_tests {
+    use super::*;
+
+    fn sample() -> Value {
+        json!({
+            "model_remains": [{
+                "model_name": "general",
+                "current_interval_used_percent": "8%",
+                "current_interval_total_percent": "100%",
+                "current_interval_status": 1,
+                "end_time": 1796731215319i64,
+                "remains_time": 1553506,
+                "current_weekly_used_percent": "19%",
+                "current_weekly_total_percent": "100%",
+                "current_weekly_status": 1,
+                "weekly_end_time": 1797274352477i64,
+                "weekly_remains_time": 544690664
+            }],
+            "base_resp": { "status_code": 0, "status_msg": "success" }
+        })
+    }
+
+    #[test]
+    fn parses_five_hour_and_weekly_used_percentages() {
+        let data = parse_minimax_usage(&sample()).unwrap();
+        assert_eq!(data["provider"], "MiniMax");
+        assert!(data["plan"].is_null());
+        let tiers = data["tiers"].as_array().unwrap();
+        assert_eq!(tiers.len(), 2);
+        assert_eq!((tiers[0]["key"].as_str(), tiers[0]["percent"].as_f64(), tiers[0]["windowSeconds"].as_f64()), (Some("tokens"), Some(8.0), Some(18000.0)));
+        assert_eq!(tiers[0]["resetsAt"], Utc.timestamp_millis_opt(1796731215319).unwrap().to_rfc3339());
+        assert!(tiers[0].get("usageMissing").is_none());
+        assert_eq!((tiers[1]["key"].as_str(), tiers[1]["percent"].as_f64(), tiers[1]["windowSeconds"].as_f64()), (Some("weekly"), Some(19.0), Some(604800.0)));
+        assert_eq!(tiers[1]["resetsAt"], Utc.timestamp_millis_opt(1797274352477).unwrap().to_rfc3339());
+    }
+
+    #[test]
+    fn scale_plan_omits_the_five_hour_window_and_bad_values_are_missing() {
+        let mut v = sample();
+        v["model_remains"][0]["current_interval_status"] = json!(3);
+        v["model_remains"][0]["current_weekly_used_percent"] = json!("not-a-number");
+        let data = parse_minimax_usage(&v).unwrap();
+        let tiers = data["tiers"].as_array().unwrap();
+        assert_eq!(tiers.len(), 1);
+        assert_eq!(tiers[0]["key"], "weekly");
+        assert_eq!(tiers[0]["usageMissing"], true);
+        // Without any usable window the error is explicit.
+        v["model_remains"][0]["current_weekly_status"] = json!(3);
+        assert!(parse_minimax_usage(&v).is_err());
+    }
+
+    #[test]
+    fn api_errors_are_readable_and_do_not_echo_upstream_text() {
+        for (code, needle) in [(1016, "invalid or expired"), (1003, "region"), (9999, "9999")] {
+            let mut v = sample();
+            v["base_resp"] = json!({ "status_code": code, "status_msg": "secret upstream detail" });
+            let err = parse_minimax_usage(&v).unwrap_err();
+            assert!(err.contains(needle), "{err}");
+            assert!(!err.contains("secret upstream detail"));
+        }
+        assert!(parse_minimax_usage(&json!({ "model_remains": [] })).is_err());
     }
 }

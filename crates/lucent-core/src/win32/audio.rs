@@ -431,7 +431,7 @@ fn read_state(enumerator: &IMMDeviceEnumerator, bound: Option<&Bound>) -> AudioS
 }
 
 /// Every session on the device with its volume control.
-fn device_sessions(device: &IMMDevice) -> Result<Vec<(RawSession, ISimpleAudioVolume)>, String> {
+pub(super) fn device_sessions(device: &IMMDevice) -> Result<Vec<(RawSession, ISimpleAudioVolume)>, String> {
     let own = std::process::id();
     let mut out = Vec::new();
     unsafe {
@@ -595,7 +595,9 @@ pub fn start(sink: Sink) {
     if TX.set(Mutex::new(tx)).is_err() {
         return;
     }
-    std::thread::Builder::new().name("lucent-audio".into()).spawn(move || run(rx)).expect("spawn audio thread");
+    if let Err(err) = std::thread::Builder::new().name("lucent-audio".into()).spawn(move || run(rx)) {
+        super::exit_log(&format!("[lucent] spawn audio thread failed: {err}"));
+    }
 }
 
 #[cfg(test)]

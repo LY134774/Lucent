@@ -16,11 +16,16 @@ use lucent_core::dock_sounds::{Action as DockSound, ORIGINAL_THEME_COUNT, PRESET
 use lucent_core::graphics;
 use lucent_core::i18n::{Lang, Text, tr as native, ui as tr, ui_dyn, ui_fill};
 use lucent_core::providers::prayer_times;
-use lucent_core::storage::settings::{MAX_BAR_HEIGHT, MIN_BAR_HEIGHT, Settings, WorldClock};
+use lucent_core::storage::settings::{MAX_BAR_EXTRA, MAX_BAR_HEIGHT, MAX_TRAY_ICON_SIZE, MIN_BAR_HEIGHT, MIN_TRAY_ICON_SIZE, Settings, WorldClock};
 use lucent_render::{Gpu, Quad, Rgba};
 use windows::Win32::Foundation::RECT;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
+
+pub mod ask;
+mod looks;
+#[cfg(test)]
+mod shots;
 
 use crate::panel::{Frame, Panel, Style};
 use crate::picker;
@@ -41,8 +46,6 @@ const SIDE: f32 = 232.0;
 const INSET: f32 = 16.0;
 const CARD_R: f32 = 16.0;
 const PILL_H: f32 = 28.0;
-/// A slider's dial: arc, value, − / +.
-const DIAL_H: f32 = 170.0;
 const FIELD_H: f32 = 32.0;
 /// `Ui::scroll` ids: the pane, the search results.
 const PANE: u64 = 10;
@@ -67,6 +70,7 @@ const BUG_REPORTERS: &[&str] = &["antocaffa", "Danat3", "danielc1304", "DejaVuDa
 pub enum Tab {
     General,
     Appearance,
+    Wallpaper,
     /// Everything that follows the music (bulge, ambiance, lyrics, transport, volume).
     Music,
     /// Game mode and the performance switches that matter while playing.
@@ -74,6 +78,8 @@ pub enum Tab {
     Widgets,
     Modules,
     Calendar,
+    /// Every AI of the chat widget in one place: sign-ins, free keys, local models (Ollama).
+    AiChat,
     Accounts,
     Integrations,
     Automations,
@@ -84,22 +90,24 @@ pub enum Tab {
 /// The sidebar (`NAV` in SettingsModal.tsx), the report tab replaced by About (version, updates, report, credits).
 const NAV: [(&str, &[Tab]); 5] = [
     ("settings.group.general", &[Tab::General]),
-    ("settings.group.appearance", &[Tab::Appearance, Tab::Music, Tab::Gaming]),
+    ("settings.group.appearance", &[Tab::Appearance, Tab::Wallpaper, Tab::Music, Tab::Gaming]),
     ("settings.group.widgets", &[Tab::Widgets, Tab::Modules, Tab::Calendar]),
-    ("settings.group.integrations", &[Tab::Accounts, Tab::Integrations]),
+    ("settings.group.integrations", &[Tab::AiChat, Tab::Accounts, Tab::Integrations]),
     ("settings.group.system", &[Tab::Automations, Tab::Advanced, Tab::About]),
 ];
 
 /// The tab's icon (`assets/settings/<tab>.png`, cut from the user's render by scripts/gen_settings_icons.py), by
 /// its icon-array key.
-const NAV_ICONS: [(Tab, &str, &[u8]); 12] = [
+const NAV_ICONS: [(Tab, &str, &[u8]); 14] = [
     (Tab::General, "settings:general", include_bytes!("../assets/settings/general.png")),
     (Tab::Appearance, "settings:appearance", include_bytes!("../assets/settings/appearance.png")),
+    (Tab::Wallpaper, "settings:wallpaper", include_bytes!("../assets/settings/wallpaper.png")),
     (Tab::Music, "settings:music", include_bytes!("../assets/settings/music.png")),
     (Tab::Gaming, "settings:gaming", include_bytes!("../assets/settings/gaming.png")),
     (Tab::Widgets, "settings:widgets", include_bytes!("../assets/settings/widgets.png")),
     (Tab::Modules, "settings:modules", include_bytes!("../assets/settings/modules.png")),
     (Tab::Calendar, "settings:calendar", include_bytes!("../assets/settings/calendar.png")),
+    (Tab::AiChat, "settings:ai-chat", include_bytes!("../assets/settings/ai-chat.png")),
     (Tab::Accounts, "settings:accounts", include_bytes!("../assets/settings/accounts.png")),
     (Tab::Integrations, "settings:integrations", include_bytes!("../assets/settings/integrations.png")),
     (Tab::Automations, "settings:automations", include_bytes!("../assets/settings/automations.png")),
@@ -124,11 +132,13 @@ fn nav_tint(tab: Tab) -> [f32; 4] {
     let (r, g, b) = match tab {
         Tab::General => (0x8E, 0x8E, 0x93),
         Tab::Appearance => (0x2C, 0x2C, 0x2E),
+        Tab::Wallpaper => (0x1F, 0x6F, 0x78),
         Tab::Music => (0xFA, 0x2D, 0x48),
         Tab::Gaming => (0x30, 0xB4, 0x50),
         Tab::Widgets => (0x0A, 0x84, 0xFF),
         Tab::Modules => (0xAF, 0x52, 0xDE),
         Tab::Calendar => (0xFF, 0x45, 0x3A),
+        Tab::AiChat => (0x1E, 0x9B, 0xD7),
         Tab::Accounts => (0xFF, 0x9F, 0x0A),
         Tab::Integrations => (0x30, 0xB0, 0x50),
         Tab::Automations => (0xFF, 0x6B, 0x22),
@@ -144,11 +154,13 @@ impl Tab {
         Some(match id {
             "general" => Tab::General,
             "appearance" => Tab::Appearance,
+            "wallpaper" => Tab::Wallpaper,
             "music" | "musique" => Tab::Music,
             "gaming" | "jeu" => Tab::Gaming,
             "widgets" => Tab::Widgets,
             "modules" => Tab::Modules,
             "calendar" => Tab::Calendar,
+            "ai-chat" | "chat" => Tab::AiChat,
             "accounts" => Tab::Accounts,
             "integrations" => Tab::Integrations,
             "automations" => Tab::Automations,
@@ -166,9 +178,11 @@ pub fn tab_label(lang: Lang, tab: Tab) -> &'static str {
         Tab::Gaming => return lucent_core::i18n::bi(lang, "Mode gaming", "Gaming"),
         Tab::General => "settings.tab.general",
         Tab::Appearance => "settings.tab.appearance",
+        Tab::Wallpaper => "settings.tab.wallpaper",
         Tab::Widgets => "settings.tab.widgets",
         Tab::Modules => "settings.tab.modules",
         Tab::Calendar => "settings.tab.calendar",
+        Tab::AiChat => "settings.tab.aiChat",
         Tab::Accounts => "settings.tab.accounts",
         Tab::Integrations => "settings.tab.integrations",
         Tab::Automations => "settings.tab.automations",
@@ -183,6 +197,8 @@ pub fn tab_label(lang: Lang, tab: Tab) -> &'static str {
 enum Label {
     Key(&'static str),
     Native(Text),
+    /// Inline bilingual text (French, English) for new built-in rows.
+    Bi(&'static str, &'static str),
     /// Proper names (accounts, brands).
     Raw(&'static str),
     /// « Clock {n} ».
@@ -192,6 +208,8 @@ enum Label {
     /// The per-screen bars section and its switch (`screens_text`).
     Screens,
     PerScreen,
+    /// Hidden icons panel size (`tray_size_text`).
+    TrayIconSize,
     /// The control takes the whole row.
     None,
 }
@@ -201,14 +219,39 @@ impl Label {
         match self {
             Label::Key(k) => tr(lang, k).to_string(),
             Label::Native(t) => native(lang, t).to_string(),
+            Label::Bi(fr, en) => lucent_core::i18n::bi(lang, fr, en).to_string(),
             Label::Raw(s) => s.to_string(),
             Label::Clock(n) => ui_fill(lang, "settings.clockN", &[("n", &(n + 1).to_string())]),
             Label::Discord => discord_label(lang).to_string(),
             Label::Screens => screens_text(lang, 0).to_string(),
             Label::PerScreen => screens_text(lang, 1).to_string(),
+            Label::TrayIconSize => tray_size_text(lang, 0).to_string(),
             Label::None => String::new(),
         }
     }
+}
+
+/// Hidden icons panel size: 0 label, 1 small, 2 medium, 3 large.
+fn tray_size_text(lang: Lang, which: usize) -> &'static str {
+    let t: [&str; 4] = match lang {
+        Lang::Fr => ["Taille des icônes cachées", "Petit", "Moyen", "Grand"],
+        Lang::Es => ["Tamaño de iconos ocultos", "Pequeño", "Mediano", "Grande"],
+        Lang::De => ["Größe versteckter Symbole", "Klein", "Mittel", "Groß"],
+        Lang::Tr => ["Gizli simge boyutu", "Küçük", "Orta", "Büyük"],
+        Lang::Ar => ["حجم الأيقونات المخفية", "صغير", "متوسط", "كبير"],
+        Lang::Ja => ["隠れたアイコンのサイズ", "小", "中", "大"],
+        Lang::Pt => ["Tamanho dos ícones ocultos", "Pequeno", "Médio", "Grande"],
+        Lang::It => ["Dimensione icone nascoste", "Piccolo", "Medio", "Grande"],
+        Lang::Ru => ["Размер скрытых иконок", "Маленький", "Средний", "Большой"],
+        Lang::Uk => ["Розмір прихованих іконок", "Малий", "Середній", "Великий"],
+        Lang::Ko => ["숨겨진 아이콘 크기", "작게", "보통", "크게"],
+        Lang::Zh => ["隐藏图标大小", "小", "中", "大"],
+        Lang::Nl => ["Grootte verborgen pictogrammen", "Klein", "Normaal", "Groot"],
+        Lang::Fa => ["اندازهٔ آیکون‌های مخفی", "کوچک", "متوسط", "بزرگ"],
+        Lang::Pl => ["Rozmiar ukrytych ikon", "Mały", "Średni", "Duży"],
+        _ => ["Hidden icons size", "Small", "Medium", "Large"],
+    };
+    t[which]
 }
 
 /// Per-screen bars: 0 the section, 1 the switch, 2 « All bars », 3 « Screen » (followed by its number).
@@ -229,6 +272,7 @@ fn screens_text(lang: Lang, which: usize) -> &'static str {
         Lang::Nl => ["Balken per scherm", "Een andere balk op elk scherm", "Alle balken", "Scherm"],
         Lang::Fa => ["نوار برای هر صفحه", "نواری متفاوت روی هر صفحه", "همهٔ نوارها", "صفحه"],
         Lang::Pl => ["Paski na ekran", "Inny pasek na każdym ekranie", "Wszystkie paski", "Ekran"],
+        Lang::He => ["סרגל לכל מסך", "סרגל אחר בכל מסך", "כל הסרגלים", "מסך"],
         _ => ["Bars per screen", "A different bar on each screen", "All bars", "Screen"],
     };
     t[which]
@@ -253,6 +297,7 @@ fn discord_label(lang: Lang) -> &'static str {
         Lang::Nl => "Discord · alle achtergronden uit de video",
         Lang::Fa => "دیسکورد · همهٔ تصاویر پس‌زمینهٔ ویدیو",
         Lang::Pl => "Discord · wszystkie tapety z filmu",
+        Lang::He => "Discord · כל הרקעים מהסרטון",
     }
 }
 
@@ -284,11 +329,14 @@ enum Cmd {
     ResetHistory,
     Url(&'static str),
     DataFolder,
+    ExportLayout,
+    ImportLayout,
     StartImage,
+    UseWindowsLogo,
     ResetStartImage,
     /// Delete a stored secret.
     Forget(&'static str),
-    /// Open the provider's official CLI sign-in (`accounts::start_login`).
+    /// Open the provider's official CLI sign-in (`accounts::sign_in`).
     SignIn(&'static str),
 }
 
@@ -303,11 +351,22 @@ enum Custom {
     Launcher,
     /// « All bars · Screen 1 · Screen 2 »: which bar Appearance edits.
     Screens,
+    /// Continuous pixel slider for Hidden Icons size (opens the live flyout on the dock).
+    TraySize,
+    /// Settings › AI Chat: each AI of the chat, its state and its one action.
+    AiAccounts,
+    /// Settings › AI Chat: Ollama and its models.
+    LocalAi,
+    BarColor,
+    /// Settings › Wallpaper: which screen, and the pictures.
+    WallScreens,
+    Walls(looks::Walls),
 }
 
 #[derive(Clone, Copy)]
 enum Ctl {
     Toggle(GetB, SetB),
+    Cards { values: &'static [&'static str], get: GetS, set: SetS, name: Name, sample: fn(&mut Ui, [f32; 4], &str, &Settings) },
     SoundTheme,
     /// Segmented pills (wrapped onto lines when they do not fit): stored values, their names, an optional swatch.
     Seg { values: &'static [&'static str], get: GetS, set: SetS, name: Name, dot: Option<Dot> },
@@ -346,17 +405,171 @@ struct Table {
 }
 
 /// The Gaming page's first sub-tab: games and apps to start. Its other sections make the second one.
-const LAUNCHER: &str = "Launcher";
+const LAUNCHER_KEY: &str = "settings.launcher";
 const GAME_COLS: usize = 6;
 const GAME_H: f32 = 98.0;
 
 fn is_launcher(sec: &Sec) -> bool {
-    matches!(sec.title, Label::Raw(LAUNCHER))
+    matches!(sec.title, Label::Key(LAUNCHER_KEY))
 }
 
 fn table() -> &'static Table {
     static T: OnceLock<Table> = OnceLock::new();
     T.get_or_init(build)
+}
+
+/// The row that configures a provider widget: the account's secret row when it has one (Accounts), else its field
+/// or section (Integrations, Calendar). None for an id the table does not know.
+pub fn setup_row(provider: &str) -> Option<usize> {
+    // (secret name, or label / section marker)
+    let (secret, mark): (&str, &str) = match provider {
+        "claude" => ("claude_session_key", ""),
+        "chatgpt" => ("chatgpt_access_token", ""),
+        "gemini" => ("gemini_oauth_token", ""),
+        "grok" => ("xai_management_key", ""),
+        "deepseek" => ("deepseek_api_key", ""),
+        "glm" => ("glm_api_key", ""),
+        "minimax" => ("minimax_api_key", ""),
+        "stripe" => ("stripe_api_key", ""),
+        "polar" => ("polar_access_token", ""),
+        "dodo" => ("dodo_api_key", ""),
+        "datafast" => ("datafast_api_key", ""),
+        "gmail" => ("gmail_oauth_token", ""),
+        "x" => ("x_bearer_token", ""),
+        "youtube" => ("youtube_api_key", ""),
+        "instagram" => ("instagram_access_token", ""),
+        "github" => ("github_token", ""),
+        "calendar" => ("ics_urls", ""),
+        "antigravity" => ("", "Antigravity"),
+        "ai-chat" => ("", "aichat.cloud"),
+        "tiktok" => ("", "settings.tiktokHandle"),
+        "leetcode" => ("", "settings.leetcodeUser"),
+        "api_counter" => ("", "settings.endpointUrl"),
+        "weather" => ("", "weather.searchCity"),
+        "prayer" => ("", "prayer.name"),
+        _ => return None,
+    };
+    let t = table();
+    if !secret.is_empty() {
+        if let Some(i) = t.rows.iter().position(|r| matches!(r.ctl, Ctl::Secret(s) if s == secret)) {
+            return Some(i);
+        }
+    }
+    if !mark.is_empty() {
+        if let Some(i) = t.rows.iter().position(|r| matches!(r.label, Label::Key(k) if k == mark)) {
+            return Some(i);
+        }
+        // A section title (Antigravity's sign-in row, the Prayer block): its first row.
+        let sec = t.secs.iter().position(|s| matches!(s.title, Label::Key(k) if k == mark) || matches!(s.title, Label::Raw(n) if n == mark))?;
+        return t.rows.iter().position(|r| r.sec == sec);
+    }
+    None
+}
+
+/// Settings › AI Chat: the pages where Gemini and OpenRouter hand out free keys.
+pub(crate) const GEMINI_KEY_URL: &str = "https://aistudio.google.com/apikey";
+pub(crate) const OPENROUTER_KEY_URL: &str = "https://openrouter.ai/keys";
+/// One AI's line in Settings › AI Chat.
+const AI_ROW: f32 = 46.0;
+/// The line above them that says where the order comes from.
+const AI_NOTE: f32 = 26.0;
+
+/// The lines of the local-models block, from the `local-ai` status. Pure.
+#[derive(Clone, Debug, PartialEq)]
+enum LocalItem {
+    Status,
+    Job,
+    /// What the scan found on this PC, and how to read the colours.
+    Pc,
+    Head(&'static str),
+    Model(String, u64),
+    Suggest(usize),
+    Custom,
+}
+
+impl LocalItem {
+    fn h(&self) -> f32 {
+        match self {
+            LocalItem::Status => 40.0,
+            LocalItem::Job => 38.0,
+            LocalItem::Pc => 46.0,
+            LocalItem::Head(_) => 30.0,
+            LocalItem::Model(..) | LocalItem::Suggest(_) => 42.0,
+            LocalItem::Custom => FIELD_H + 12.0,
+        }
+    }
+}
+
+fn local_items(v: &serde_json::Value) -> Vec<LocalItem> {
+    use lucent_core::providers::local_ai::SUGGESTED;
+    let mut out = vec![LocalItem::Status];
+    let job = &v["job"];
+    if job["running"].as_bool() == Some(true) || job["error"].is_string() {
+        out.push(LocalItem::Job);
+    }
+    if v["pc"].is_object() {
+        out.push(LocalItem::Pc);
+    }
+    // Before Ollama runs the suggestions still show, coloured: what this PC can run is worth knowing before installing.
+    let running = v["running"].as_bool() == Some(true);
+    if !running && !v["pc"].is_object() {
+        return out;
+    }
+    let models: Vec<(String, u64)> = v["models"].as_array().into_iter().flatten().filter_map(|m| Some((m["name"].as_str()?.to_string(), m["size"].as_u64().unwrap_or(0)))).collect();
+    if !models.is_empty() {
+        out.push(LocalItem::Head("local.installed"));
+        out.extend(models.iter().map(|(n, s)| LocalItem::Model(n.clone(), *s)));
+    }
+    out.push(LocalItem::Head(if running { "local.suggested" } else { "local.canRun" }));
+    // `gemma3:1b` is listed by Ollama as `gemma3:1b`; a bare name means `:latest`.
+    out.extend((0..SUGGESTED.len()).filter(|&i| !models.iter().any(|(n, _)| n == SUGGESTED[i].0)).map(LocalItem::Suggest));
+    if running {
+        out.push(LocalItem::Custom);
+    }
+    out
+}
+
+/// A model's verdict on this PC, from the `speed` of `local-ai`: text and colour.
+fn verdict(lang: Lang, v: &serde_json::Value, name: &str) -> Option<(String, Rgba)> {
+    use crate::widgets::ui::{AMBER, GREEN, RED};
+    let s = &v["speed"][name];
+    let tps = s["tps"].as_f64()?;
+    let n = format::decimal(lang, tps, if tps < 10.0 { 1 } else { 0 });
+    Some(match s["fit"].as_str()? {
+        "too-big" => (tr(lang, "local.tooBig").to_string(), RED),
+        _ if tps < 3.0 => (ui_fill(lang, "local.tooSlow", &[("n", &n)]), RED),
+        _ if tps < 10.0 => (ui_fill(lang, "local.slow", &[("n", &n)]), AMBER),
+        _ => (ui_fill(lang, "local.fast", &[("n", &n)]), GREEN),
+    })
+}
+
+/// One model line of Settings › AI Chat: colour dot, name, `sub` below, the verdict and a button at the end. True
+/// when the button was clicked.
+fn model_row(ui: &mut Ui, r: [f32; 4], cy: f32, name: &str, sub: &str, verdict: Option<(String, Rgba)>, button: Option<&str>) -> bool {
+    let t = ui.t().clone();
+    let aw = button.map_or(0.0, |b| ui.measure(b, 12.0, 600) + 16.0);
+    let vw = verdict.as_ref().map_or(0.0, |(v, _)| ui.measure(v, 11.5, 600) + 12.0);
+    let tw = (r[2] - 16.0 - aw - vw - 12.0).max(0.0);
+    if let Some((_, c)) = &verdict {
+        ui.quad(Quad::new(ui.at(r, 0.0, 8.0), cy - 11.0, 8.0, 8.0, *c).radius(4.0));
+    }
+    ui.label(name, 12.5, 600, ui.at(r, 16.0, tw), tw, cy - 7.0, Align::Start, t.text);
+    ui.label(sub, 11.5, 400, ui.at(r, 16.0, tw), tw, cy + 9.0, Align::Start, t.muted);
+    if let Some((text, c)) = &verdict {
+        let w = vw - 12.0;
+        ui.label(text, 11.5, 600, ui.at(r, r[2] - aw - 12.0 - w, w), w, cy, Align::End, *c);
+    }
+    button.is_some_and(|b| ui.pill_button(ui.at(r, r[2] - aw, aw), cy, b, 12.0, false).1)
+}
+
+/// Bytes as « 806 MB » / « 2.5 GB » in the reader's decimal mark.
+fn size_text(lang: Lang, bytes: f64) -> String {
+    if bytes >= 1e9 { format!("{} GB", format::decimal(lang, bytes / 1e9, 1)) } else { format!("{} MB", format::decimal(lang, bytes / 1e6, 0)) }
+}
+
+/// The tab a row of the table lives on.
+pub fn row_tab(i: usize) -> Option<Tab> {
+    table().rows.get(i).map(|r| r.tab)
 }
 
 struct B {
@@ -396,6 +609,22 @@ fn set_dock_height_from_dial(settings: &mut Settings, height: f64) {
     }
 }
 
+/// Write a Hidden Icons icon size in logical pixels: snaps to `"small"`, `"medium"` (the bar's default) or `"large"`
+/// when it lands on one of those presets, otherwise stores the rounded integer pixel value.
+fn set_tray_icon_px(settings: &mut Settings, size: &theme::Size, px: f32) {
+    let px = px.round().clamp(MIN_TRAY_ICON_SIZE as f32, MAX_TRAY_ICON_SIZE as f32);
+    let default_px = crate::widgets::tray::default_icon_px(size).round();
+    settings.tray_icon_size = if (px - default_px).abs() < 0.5 {
+        "medium".into()
+    } else if (px - crate::widgets::tray::TRAY_SMALL_PX).abs() < 0.5 {
+        "small".into()
+    } else if (px - crate::widgets::tray::TRAY_LARGE_PX).abs() < 0.5 {
+        "large".into()
+    } else {
+        (px as u32).to_string()
+    };
+}
+
 /// A key's text, or `fallback` when the dictionaries have no such key.
 fn dk(lang: Lang, key: &str, fallback: &str) -> String {
     ui_dyn(lang, key).unwrap_or(fallback).to_string()
@@ -423,6 +652,32 @@ fn hue_hex(h: f64) -> String {
     format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])
 }
 
+/// The colours the picker starts from: the bar's own, the accent on glass (it has none).
+fn bar_colors(s: &Settings) -> (Rgba, Option<Rgba>) {
+    theme::custom_colors(&s.theme).unwrap_or_else(|| {
+        let t = theme::theme(&s.theme, &s.accent);
+        (if t.surface[3] < 0.5 { t.accent } else { t.surface }, None)
+    })
+}
+
+fn set_bar_colors(s: &mut Settings, start: Rgba, end: Option<Rgba>) {
+    s.theme = theme::custom_id(start, end);
+}
+
+/// « #0B2B33 #1F6F78 »: one colour or two, typed or asked in the chat. Anything else leaves the bar as it is.
+const COLOR_CODE: Field = Field {
+    get: |s| theme::custom_colors(&s.theme).map_or_else(String::new, |(a, b)| [Some(a), b].into_iter().flatten().map(theme::to_hex).collect::<Vec<_>>().join(" ")),
+    set: |s, v| {
+        let mut colors = v.split([' ', ',', ';']).filter(|w| !w.is_empty()).map(|w| theme::hex(&format!("#{}", w.trim_start_matches('#'))));
+        if let (Some(Some(start)), end, None) = (colors.next(), colors.next(), colors.next()) {
+            if let Some(end) = end.map_or(Some(None), |c| c.map(Some)) {
+                set_bar_colors(s, start, end);
+            }
+        }
+    },
+    placeholder: "#0B2B33 #1F6F78",
+};
+
 /// The accent's hue in degrees (210, system blue, for a colour without one).
 fn accent_hue(s: &Settings) -> f64 {
     let Some([r, g, b, _]) = theme::hex(&s.accent) else { return 210.0 };
@@ -444,7 +699,7 @@ fn pct(lang: Lang, v: f64) -> String {
     format::percent(lang, v * 100.0)
 }
 
-const LANG_CODES: [&str; 16] = ["fr", "en", "es", "de", "tr", "ar", "ja", "pt", "it", "ru", "uk", "ko", "zh", "nl", "fa", "pl"];
+const LANG_CODES: [&str; 17] = ["fr", "en", "es", "de", "tr", "ar", "ja", "pt", "it", "ru", "uk", "ko", "zh", "nl", "fa", "pl", "he"];
 
 /// Each language in its own name (`LANGUAGES` in translations.ts).
 fn lang_name(code: &str) -> &'static str {
@@ -465,6 +720,7 @@ fn lang_name(code: &str) -> &'static str {
         "nl" => "Nederlands",
         "fa" => "فارسی",
         "pl" => "Polski",
+        "he" => "עברית",
         _ => "",
     }
 }
@@ -476,6 +732,25 @@ const TINTS: [&str; 8] = ["clear", "azure", "violet", "mint", "smoke", "rose", "
 /// shortcut: a few system accent swatches instead of the WebView's free colour input; a custom colour saved by the
 /// Tauri app is kept (no swatch selected) until one is picked.
 const ACCENTS: [&str; 8] = ["#0A84FF", "#5E5CE6", "#BF5AF2", "#FF375F", "#FF9F0A", "#FFD60A", "#30D158", "#64D2FF"];
+
+/// « Thème jour et nuit »: off, Windows' light / dark mode, sunrise and sunset.
+const DAY_NIGHT: [&str; 3] = ["off", "windows", "sun"];
+
+fn day_night_key(v: &str) -> &'static str {
+    match v {
+        "windows" => "settings.dayNightWindows",
+        "sun" => "settings.dayNightSun",
+        _ => "settings.dayNightOff",
+    }
+}
+
+fn theme_dot(v: &str) -> Rgba {
+    let c = theme::theme(v, "#0A84FF").surface;
+    [c[0], c[1], c[2], 1.0]
+}
+
+/// Text colours of the bar; the first is the theme's own.
+const BAR_TEXTS: [&str; 8] = ["", "#FFFFFF", "#111113", "#FFD60A", "#FF9F0A", "#FF6482", "#64D2FF", "#66D4A0"];
 
 /// « Mode Legacy » on: keep the current look, then put the original Lucent one (WinGlass / Lucent 2.x defaults: Segoe UI,
 /// clear liquid glass at 0.2 frost, refraction 1, bulge, medium bar, no Clear mode). Off: the kept look comes back.
@@ -686,14 +961,15 @@ fn set_clock_zone<const N: usize>(s: &mut Settings, v: &str) {
 type Account = (&'static str, &'static [(&'static str, &'static str)], Option<&'static str>);
 
 /// `AI_ACCOUNTS` / `OTHER_ACCOUNTS`: name, (secret, label) fields, note.
-const AI_ACCOUNTS: [Account; 7] = [
+const AI_ACCOUNTS: [Account; 8] = [
     ("Claude", &[("claude_session_key", "account.claude.session"), ("claude_oauth_token", "account.claude.oauth")], Some("account.claude.note")),
     ("ChatGPT", &[("chatgpt_access_token", "account.chatgpt.token"), ("chatgpt_account_id", "account.chatgpt.account")], Some("account.chatgpt.note")),
-    ("Gemini", &[("gemini_oauth_token", "account.gemini.token"), ("gemini_project_id", "account.gemini.project")], None),
+    ("Gemini", &[("gemini_api_key", "account.gemini.chatKey"), ("gemini_oauth_token", "account.gemini.token"), ("gemini_project_id", "account.gemini.project")], None),
     ("Antigravity", &[], Some("account.antigravity.note")),
     ("Grok (xAI)", &[("xai_management_key", "account.grok.key"), ("xai_team_id", "account.grok.team")], None),
-    ("DeepSeek", &[("deepseek_api_key", "account.apiKey")], None),
+    ("DeepSeek", &[("openrouter_api_key", "account.deepseek.openrouter"), ("deepseek_api_key", "account.apiKey")], None),
     ("GLM (Z.ai)", &[("glm_api_key", "account.glm.key")], None),
+    ("MiniMax", &[("minimax_api_key", "account.minimax.key")], None),
 ];
 /// « Sign in with … » for the AI accounts whose official CLI can sign in (`accounts::AI_PROVIDERS`).
 fn sign_in_button(section: &str) -> Option<&'static [(Label, Cmd)]> {
@@ -833,6 +1109,23 @@ fn calendar_status(c: &Ctx) -> String {
     }
 }
 
+/// The MiniMax account row: the poller's state for the stored key, with the readable error (invalid key, wrong
+/// region…) when reading the quota failed; the same message the widget tile shows.
+fn minimax_status(c: &Ctx) -> String {
+    if !c.secrets.iter().any(|s| s == "minimax_api_key") {
+        return tr(c.lang, "settings.status.unconfigured").into();
+    }
+    let p = c.data.provider("minimax");
+    match text(p, "status") {
+        "ok" | "simulated" => tr(c.lang, "settings.status.ok").into(),
+        "error" => {
+            let e = text(p, "error");
+            if e.is_empty() { tr(c.lang, "settings.status.error").into() } else { format!("{} · {}", tr(c.lang, "settings.status.error"), e) }
+        }
+        _ => tr(c.lang, "common.loading").into(),
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn build() -> Table {
     use Label::{Clock, Key as K, Native, Raw};
@@ -910,9 +1203,17 @@ fn build() -> Table {
         }),
     )
     .show = |s| s.auto_hide_dock || s.desktop_only;
+    b.row(K("settings.desktopDoubleClickIcons"), None, toggle!(desktop_double_click_icons));
     b.row(K("settings.dockSnap"), None, toggle!(dock_snap));
     b.row(K("settings.appAttentionFlash"), None, toggle!(app_attention_flash));
-    b.row(K("settings.desktopDoubleClickIcons"), None, toggle!(desktop_double_click_icons));
+    b.row(
+        K("settings.attentionStyle"),
+        None,
+        seg(&["flash", "bounce"], |s| s.app_attention_style.clone(), |s, v| s.app_attention_style = v.into(), |l, v| {
+            tr(l, if v == "bounce" { "settings.attentionBounce" } else { "settings.attentionFlash" }).into()
+        }),
+    )
+    .show = |s| s.app_attention_flash;
     b.row(K("settings.desktopOnly"), Some("settings.desktopOnlyHint"), toggle!(desktop_only));
     b.row(
         K("settings.windowOverlap"),
@@ -941,12 +1242,25 @@ fn build() -> Table {
             },
         ),
     );
+    b.row(K("settings.adaptiveKeepStretched"), Some("settings.adaptiveKeepStretchedHint"), toggle!(adaptive_keep_stretched)).show = |s| s.adaptive_bar;
+    b.row(K("settings.hideIdleMedia"), Some("settings.hideIdleMediaHint"), toggle!(hide_idle_media));
+    b.row(K("settings.autoBalanceSearch"), Some("settings.autoBalanceSearchHint"), toggle!(auto_balance_search));
+    b.row(K("settings.adaptiveSplitStretch"), Some("settings.adaptiveSplitStretchHint"), toggle!(adaptive_split_stretch)).show = |s| s.adaptive_bar;
     b.row(K("settings.dockOffset"), Some("settings.dockOffsetHint"), Ctl::Slider { get: |s| s.dock_offset.min(48.0), set: |s, v| s.dock_offset = v, min: 0.0, max: 48.0, step: 1.0, fmt: px });
+    b.row(K("settings.windowGap"), Some("settings.windowGapHint"), Ctl::Slider { get: |s| s.window_gap, set: |s, v| s.window_gap = v, min: 0.0, max: 48.0, step: 1.0, fmt: px }).show =
+        |s| s.reserves_space() && s.taskbar_mode != "native";
+    b.row(K("settings.dockHeight"), None, dock_height);
+    b.row(
+        K("settings.dockExtraHeight"),
+        None,
+        Ctl::Slider { get: Settings::dock_extra_height, set: Settings::set_dock_extra_height, min: 0.0, max: MAX_BAR_EXTRA, step: 1.0, fmt: px },
+    );
     b.row(K("settings.allMonitors"), Some("settings.allMonitorsHint"), toggle!(dock_all_monitors));
     b.row(K("settings.glassAllMonitors"), Some("settings.glassAllMonitorsHint"), toggle!(glass_all_monitors)).show = |s| s.dock_all_monitors;
+    b.row(K("settings.stretchFix"), Some("settings.stretchFixHint"), toggle!(stretch_fix));
     b.row(K("settings.hideFullscreen"), Some("settings.hideFullscreenHint"), toggle!(hide_on_fullscreen));
     b.row(K("settings.hideMaximized"), None, toggle!(hide_on_maximized));
-    b.row(K("settings.keepOtherScreens"), Some("settings.keepOtherScreensHint"), toggle!(keep_other_screens)).show = |s| s.dock_all_monitors && (s.hide_on_fullscreen || s.game_mode);
+    b.row(K("settings.keepOtherScreens"), Some("settings.keepOtherScreensHint"), toggle!(keep_other_screens)).show = |s| s.dock_all_monitors && s.game_mode;
     b.row(K("settings.macosWindowAnimation"), Some("settings.macosWindowAnimationHint"), toggle!(macos_window_animation));
     b.row(
         K("settings.windowAnimationStyle"),
@@ -962,6 +1276,7 @@ fn build() -> Table {
     .show = |s| s.macos_window_animation;
 
     b.sec(K("settings.taskbar"), Some("settings.taskbarDesc"));
+    b.row(K("settings.appPreviewControls"), Some("settings.appPreviewControlsHint"), toggle!(app_preview_controls));
     b.row(
         K("settings.nativeTaskbar"),
         None,
@@ -1005,6 +1320,7 @@ fn build() -> Table {
             .into()
         }),
     );
+    b.row(K("settings.showSeconds"), Some("settings.showSecondsHint"), toggle!(show_seconds));
     // shortcut: only the setting is saved here; writing the Run key needs the user's go-ahead and lands in Step 4b.
     b.row(K("settings.launchAtLogin"), None, toggle!(launch_at_login));
     // One lone Win press cannot do both.
@@ -1028,8 +1344,10 @@ fn build() -> Table {
     b.row(K("settings.altTabHover"), None, toggle!(alt_tab_hover)).show = |s| s.alt_tab;
     b.row(K("settings.adminKeys"), Some("settings.adminKeysHint"), toggle!(admin_keys)).show = |s| s.alt_tab || s.win_key_menu;
     b.row(K("settings.searchHotkey"), Some("settings.searchHotkeyHint"), toggle!(search_hotkey));
+    b.row(K("settings.winKeyOpensSearch"), Some("settings.winKeyOpensSearchHint"), toggle!(win_key_opens_search));
 
     b.sec(K("settings.dockSounds"), None);
+    b.row(K("settings.barSounds"), Some("settings.barSoundsHint"), toggle!(bar_sounds));
     b.row(K("settings.dockVolume"), None, Ctl::Slider {
         get: |s| f64::from(s.dock_sounds.volume),
         set: |s, v| s.dock_sounds.volume = v.round().clamp(0.0, 100.0) as u8,
@@ -1042,6 +1360,23 @@ fn build() -> Table {
     b.sec(Label::Screens, None);
     b.row(Label::PerScreen, None, toggle!(bars_per_screen));
     b.row(Label::None, None, Ctl::Custom(Custom::Screens));
+    b.sec(K("settings.barColor"), Some("settings.barColorDesc"));
+    b.row(
+        K("settings.barRamps"),
+        None,
+        Ctl::Cards { values: &looks::RAMPS, get: |s| s.theme.clone(), set: |s, v| s.theme = v.into(), name: looks::ramp_name, sample: looks::color_sample },
+    );
+    b.row(Label::None, None, Ctl::Custom(Custom::BarColor));
+    b.row(K("settings.barColorCode"), Some("settings.barColorCodeHint"), Ctl::Text(COLOR_CODE));
+    b.row(K("settings.barFollow"), Some("settings.barFollowHint"), seg(&looks::FOLLOWS, |s| s.bar_follow.clone(), |s, v| s.bar_follow = v.into(), looks::follow_name));
+    b.sec(K("settings.lights"), Some("settings.lightsDesc"));
+    b.row(K("settings.lightsOut"), Some("settings.lightsOutHint"), toggle!(lights_out));
+    b.sec(K("settings.iconPack"), Some("settings.iconPackHint"));
+    b.row(
+        K("settings.iconPackStyle"),
+        None,
+        Ctl::Cards { values: &crate::ui::iconpack::PACKS, get: |s| s.icon_pack.clone(), set: |s, v| s.icon_pack = v.into(), name: looks::pack_name, sample: looks::icon_sample },
+    );
     b.sec(K("settings.glassCard"), None);
     b.row(K("settings.glassStyle"), Some("settings.glassStyleHint"), seg(&STYLE_IDS, |s| style_of(s).unwrap_or_default().into(), apply_style, |l, v| dk(l, &format!("style.{v}"), if v == "aura" { "Aura" } else { v })));
     b.row(
@@ -1058,6 +1393,12 @@ fn build() -> Table {
             }),
         },
     );
+    // « Thème jour et nuit »: two themes, switched with Windows' mode or the sun (`appearance` keeps them in step).
+    b.row(K("settings.dayNight"), Some("settings.dayNightHint"), seg(&DAY_NIGHT, |s| s.auto_theme.clone(), |s, v| s.auto_theme = v.into(), |l, v| tr(l, day_night_key(v)).into()));
+    b.row(K("settings.dayTheme"), None, Ctl::Seg { values: &THEMES, get: |s| s.day_theme.clone(), set: |s, v| s.day_theme = v.into(), name: |l, v| dk(l, &format!("theme.{v}.name"), v), dot: Some(theme_dot) })
+        .show = |s| s.auto_theme != "off";
+    b.row(K("settings.nightTheme"), None, Ctl::Seg { values: &THEMES, get: |s| s.night_theme.clone(), set: |s, v| s.night_theme = v.into(), name: |l, v| dk(l, &format!("theme.{v}.name"), v), dot: Some(theme_dot) })
+        .show = |s| s.auto_theme != "off";
     b.row(
         K("settings.oldThemes"),
         Some("settings.oldThemesHint"),
@@ -1087,6 +1428,18 @@ fn build() -> Table {
     );
     // The whole spectrum under the swatches: a rainbow track, any hue.
     b.row(Label::None, None, Ctl::Slider { get: accent_hue, set: |s, v| s.accent = hue_hex(v), min: 0.0, max: 359.0, step: 1.0, fmt: deg });
+    b.row(K("settings.accentWindows"), Some("settings.accentWindowsHint"), toggle!(accent_windows));
+    b.row(
+        K("settings.barText"),
+        None,
+        Ctl::Seg {
+            values: &BAR_TEXTS,
+            get: |s| s.bar_text.to_ascii_uppercase(),
+            set: |s, v| s.bar_text = v.into(),
+            name: |l, v| if v.is_empty() { tr(l, "settings.timeAuto").into() } else { String::new() },
+            dot: Some(|v| theme::hex(v).unwrap_or([0.5, 0.5, 0.5, 1.0])),
+        },
+    );
     b.row(
         K("settings.size"),
         None,
@@ -1100,13 +1453,26 @@ fn build() -> Table {
     b.row(K("settings.dockHeight"), None, dock_height);
     b.row(K("sysmenu.bulge"), Some("sysmenu.bulgeHint"), toggle!(glass_bulge));
     b.row(K("settings.iconMagnify"), Some("settings.iconMagnifyHint"), toggle!(icon_magnify));
+    b.row(K("settings.iconMagnifyInPlace"), Some("settings.iconMagnifyInPlaceHint"), toggle!(icon_magnify_in_place)).show = |s| s.icon_magnify;
     b.row(K("settings.dimMinimized"), Some("settings.dimMinimizedHint"), toggle!(dim_minimized));
     b.row(K("settings.minimizedOpacity"), None, Ctl::Slider { get: |s| s.minimized_opacity, set: |s, v| s.minimized_opacity = v, min: 0.2, max: 1.0, step: 0.04, fmt: pct }).show = |s| s.dim_minimized;
     b.row(K("sysmenu.clear"), Some("settings.clearHint"), toggle!(clear_mode));
     b.row(K("settings.barOutline"), None, toggle!(bar_outline));
     b.row(K("sysmenu.captureVisible"), Some("sysmenu.captureVisibleHint"), toggle!(capture_visible));
+    b.row(K("settings.screenshotDock"), Some("settings.screenshotDockHint"), toggle!(screenshot_dock)).show = |s| !s.capture_visible;
+    b.sec(K("settings.startTiles"), Some("settings.startTilesDesc"));
+    macro_rules! tile {
+        ($label:literal, $slot:literal) => {
+            b.row(K($label), None, seg(&lucent_core::storage::settings::START_TILE_CHOICES, |s| s.start_tile($slot), |s, v| s.set_start_tile($slot, v), |l, v| ui_dyn(l, if v.is_empty() { "sysmenu.emptyTile" } else { crate::widgets::start_tile(v).1 }).unwrap_or(v).to_string()))
+        };
+    }
+    tile!("settings.startTile1", 0);
+    tile!("settings.startTile2", 1);
+    tile!("settings.startTile3", 2);
+    b.row(K("sysmenu.windowsSettings"), None, toggle!(start_show_windows_settings));
+    b.row(K("sysmenu.discord"), None, toggle!(start_show_discord));
     b.sec(Native(Text::StartButton), None);
-    b.row(Label::None, None, Ctl::Actions(&[(K("startbtn.change"), Cmd::StartImage), (K("startbtn.reset"), Cmd::ResetStartImage)]));
+    b.row(Label::None, None, Ctl::Actions(&[(K("startbtn.change"), Cmd::StartImage), (K("startbtn.windows"), Cmd::UseWindowsLogo), (K("startbtn.reset"), Cmd::ResetStartImage)]));
     b.row(K("frame.fit"), None, seg(&["cover", "contain"], |s| s.start_button_fit.clone(), |s, v| s.start_button_fit = v.into(), |l, v| dk(l, &format!("frame.{v}"), v)));
     b.row(
         Native(Text::ButtonWidth),
@@ -1116,18 +1482,44 @@ fn build() -> Table {
 
     // ------------------------------------------------ Widgets
     // ------------------------------------------------ Music
+    b.tab = Tab::Wallpaper;
+    b.sec(Label::Bi("Lucent Stage", "Lucent Stage"), None);
+    b.row(Label::Bi("Lucent Stage en fond d'écran quand une musique joue", "Lucent Stage as the wallpaper while music plays"), None, toggle!(stage_wallpaper));
+    b.sec(K("wallpaper.drawn"), Some("wallpaper.drawnDesc"));
+    b.row(Label::None, None, Ctl::Custom(Custom::WallScreens));
+    b.row(Label::None, None, Ctl::Custom(Custom::Walls(looks::Walls::Drawn)));
+    b.sec(K("wallpaper.own"), Some("wallpaper.ownDesc"));
+    b.row(Label::None, None, Ctl::Custom(Custom::Walls(looks::Walls::Own)));
+    b.sec(K("follow.windows"), None);
+    b.row(Label::None, None, Ctl::Custom(Custom::Walls(looks::Walls::Windows)));
+
     b.tab = Tab::Music;
     b.sec(K("settings.music"), None);
     b.row(K("settings.soundWave"), None, toggle!(sound_wave));
     b.row(K("settings.musicBulge"), None, Ctl::Slider { get: |s| s.music_bulge, set: |s, v| s.music_bulge = v, min: 0.2, max: 2.0, step: 0.05, fmt: |_, v| format!("{} %", (v * 100.0).round()) });
     b.row(K("sysmenu.ambiance"), Some("settings.ambianceHintUi"), toggle!(music_ambiance));
+    b.row(K("settings.ambianceCover"), Some("settings.ambianceCoverHint"), toggle!(ambiance_cover));
+    b.row(K("settings.perMonitorMedia"), Some("settings.perMonitorMediaHint"), toggle!(per_monitor_media));
     b.row(K("settings.showLyrics"), Some("settings.showLyricsHint"), toggle!(show_lyrics));
+    b.row(K("settings.lyricsGlassBridge"), None, toggle!(lyrics_glass_bridge)).show = |s| s.show_lyrics && s.lyrics_placement == "outside"
+        && !s.side() && !s.clear_mode && matches!(s.theme.as_str(), "liquid-glass" | "matte-glass");
+    b.row(
+        K("settings.lyricsPlacement"),
+        None,
+        seg(&["dock", "outside"], |s| s.lyrics_placement.clone(), |s, v| s.lyrics_placement = v.into(), |l, v| {
+            tr(l, if v == "dock" { "settings.lyricsInDock" } else { "settings.lyricsOutside" }).into()
+        }),
+    )
+    .show = |s| s.show_lyrics;
+    b.row(K("settings.lyricsBassLight"), None, toggle!(lyrics_bass_light)).show = |s| s.show_lyrics && s.lyrics_placement == "outside" && !s.side();
     b.row(K("settings.accentControls"), None, toggle!(accent_controls));
+    b.row(K("settings.volumeDrop"), Some("settings.volumeDropHint"), toggle!(volume_drop)).show = |s| !s.side() && !s.clear_mode && s.theme != "transparent";
+    b.row(K("settings.volumeKeys"), Some("settings.volumeKeysHint"), toggle!(volume_keys)).show = |s| s.glass_volume() && !s.auto_hide_dock && !s.desktop_only;
     b.row(K("settings.volumeStep"), None, Ctl::Slider { get: |s| s.volume_step, set: |s, v| s.volume_step = v, min: 1.0, max: 20.0, step: 1.0, fmt: |_, v| format!("{} %", v.round()) });
 
     // ------------------------------------------------ Gaming
     b.tab = Tab::Gaming;
-    b.sec(Raw(LAUNCHER), None);
+    b.sec(K(LAUNCHER_KEY), None);
     b.row(Label::None, None, Ctl::Custom(Custom::Launcher));
     b.sec(K("settings.gamePerformance"), None);
     b.row(K("settings.gameMode"), None, toggle!(game_mode));
@@ -1140,18 +1532,47 @@ fn build() -> Table {
     b.sec(K("settings.dock"), None);
     b.row(K("settings.lockWidgets"), Some("settings.lockWidgetsHint"), toggle!(lock_widgets));
     b.row(K("settings.lockBarSize"), Some("settings.lockBarSizeHint"), toggle!(lock_bar_size));
+    b.row(K("settings.aiSymbols"), Some("settings.aiSymbolsHint"), toggle!(ai_symbols));
+    b.row(K("settings.aiColors"), Some("settings.aiColorsHint"), toggle!(ai_colors));
     b.row(K("settings.dynamicNotch"), Some("settings.dynamicNotchHint"), toggle!(dynamic_notch));
+    b.row(Label::Bi("Verrouiller l'encoche (seuls le cadenas et les boutons de musique restent cliquables)", "Lock the notch (only its padlock and music buttons stay clickable)"), None, toggle!(notch_locked)).show = |s| s.dynamic_notch;
+    b.row(Label::Bi("Masquer l'encoche quand le curseur n'est pas dessus", "Hide the notch when the cursor is not on it"), None, toggle!(notch_auto_hide)).show = |s| s.dynamic_notch;
+    b.row(K("settings.notchClock"), None, toggle!(notch_clock)).show = |s| s.dynamic_notch;
+    b.row(Label::Bi("Encoche en verre dans les jeux", "Glass notch over games"), None, toggle!(notch_game_glass)).show = |s| s.dynamic_notch && matches!(s.theme.as_str(), "liquid-glass" | "matte-glass");
     b.row(K("settings.appsScope"), Some("settings.appsScopeHint"), seg(&["all", "monitor"], |s| s.apps_scope.clone(), |s, v| s.apps_scope = v.into(), |l, v| dk(l, &format!("settings.appsScope.{v}"), v)));
     b.row(
         K("settings.appsMax"),
         Some("settings.appsMaxHint"),
         seg(&["0", "4", "6", "8", "10", "12"], |s| s.apps_max.to_string(), |s, v| s.apps_max = v.parse().unwrap_or(0), |l, v| if v == "0" { tr(l, "settings.appsMax.all").into() } else { v.into() }),
     );
+    b.row(K("settings.barScrollVolume"), Some("settings.barScrollVolumeHint"), toggle!(bar_scroll_volume));
     b.row(
         K("settings.appVolumeStep"),
         Some("settings.appVolumeStepHint"),
         seg(&["1", "2", "5"], |s| s.app_volume_step.to_string(), |s, v| s.app_volume_step = v.parse().unwrap_or(2), |l, v| format::percent(l, v.parse().unwrap_or(0.0))),
+    )
+    .show = |s| s.bar_scroll_volume;
+    b.row(
+        Label::TrayIconSize,
+        None,
+        seg(
+            &["small", "medium", "large"],
+            |s| s.tray_icon_size.clone(),
+            |s, v| s.tray_icon_size = v.into(),
+            |l, v| {
+                tray_size_text(
+                    l,
+                    match v {
+                        "small" => 1,
+                        "large" => 3,
+                        _ => 2,
+                    },
+                )
+                .into()
+            },
+        ),
     );
+    b.row(Label::None, None, Ctl::Custom(Custom::TraySize));
     b.sec(K("settings.weather"), Some("settings.weatherDesc"));
     b.row(K("weather.searchCity"), None, Ctl::Custom(Custom::Weather));
     b.row(K("settings.cityLabel"), None, text!("Paris", providers.weather_city));
@@ -1173,6 +1594,7 @@ fn build() -> Table {
     );
     b.row(Label::None, None, Ctl::Custom(Custom::Prayer));
     b.row(K("prayer.method"), None, seg(&["3", "12", "2", "4", "17"], |s| s.prayer.method.to_string(), |s, v| s.prayer.method = v.parse().unwrap_or(3), |_, v| method_name(v).into())).show = |s| s.prayer.source == "city";
+    b.row(Label::Bi("Asr hanafite (plus tard)", "Hanafi Asr (later)"), None, toggle!(prayer.asr_hanafi)).show = |s| s.prayer.source == "city" && s.prayer.method != 17;
     // JAKIM (Malaysia): the official zone, read from e-Solat; a state first, then its zones.
     b.row(K("prayer.jakimZone"), Some("prayer.jakimZoneHint"), seg(JAKIM_STATES, |s| s.prayer.jakim_zone.get(..3).unwrap_or("").into(), |s, v| if !s.prayer.jakim_zone.starts_with(v) { s.prayer.jakim_zone = format!("{v}01") }, |_, v| jakim_state_name(v).into())).show = |s| s.prayer.source == "city" && s.prayer.method == 17;
     b.row(Label::None, None, seg(JAKIM_JHR, |s| s.prayer.jakim_zone.clone(), |s, v| s.prayer.jakim_zone = v.into(), |_, v| jakim_zone_name(v).into())).show = |s| s.prayer.source == "city" && s.prayer.method == 17 && s.prayer.jakim_zone.starts_with("JHR");
@@ -1229,6 +1651,15 @@ fn build() -> Table {
     // ------------------------------------------------ Modules & recipes
     b.tab = Tab::Modules;
     b.sec(K("recipes.title"), Some("recipes.desc"));
+    // Portable JSON layout/config export & import using native COM file dialogs.
+    b.row(
+        K("settings.shareBar"),
+        Some("settings.shareBarHint"),
+        Ctl::Actions(&[
+            (Label::Bi("Exporter…", "Export…"), Cmd::ExportLayout),
+            (Label::Bi("Importer…", "Import…"), Cmd::ImportLayout),
+        ]),
+    );
     b.row(Label::None, None, Ctl::Custom(Custom::Recipes));
     b.sec(K("modules.title"), Some("modules.desc"));
     b.row(Label::None, None, Ctl::Custom(Custom::Modules));
@@ -1239,6 +1670,39 @@ fn build() -> Table {
     b.row(K("settings.saveFeeds"), Some("settings.icsStored"), Ctl::Secret("ics_urls"));
     b.row(Label::None, None, Ctl::Info(calendar_status, Some((K("settings.removeFeeds"), Cmd::Forget("ics_urls")))));
     b.row(K("settings.simulationMode"), None, toggle!(simulation));
+
+    // ------------------------------------------------ AI Chat
+    b.tab = Tab::AiChat;
+    b.sec(K("aichat.cloud"), Some("aichat.cloudDesc"));
+    b.row(Label::None, None, Ctl::Custom(Custom::AiAccounts));
+    b.row(
+        K("effort"),
+        Some("effort.hint"),
+        seg(&["auto", "low", "medium", "high", "max"], |s| s.chat_effort.clone(), |s, v| s.chat_effort = v.into(), |l, v| dk(l, &format!("effort.{v}"), v)),
+    );
+    b.sec(K("aichat.keys"), None);
+    b.row(K("account.gemini.chatKey"), None, Ctl::Secret("gemini_api_key"));
+    b.row(K("account.deepseek.openrouter"), None, Ctl::Secret("openrouter_api_key"));
+    b.sec(K("local.title"), Some("local.desc"));
+    b.row(Label::None, None, Ctl::Custom(Custom::LocalAi));
+    b.sec(K("dictation.title"), Some("dictation.desc"));
+    b.row(K("dictation.on"), Some("dictation.onHint"), toggle!(dictation.enabled));
+    b.row(
+        K("dictation.hotkey"),
+        None,
+        seg(&["ctrl-alt-d", "ctrl-alt-space", "f8"], |s| s.dictation.hotkey.clone(), |s, v| s.dictation.hotkey = v.into(), |_, v| match v {
+            "ctrl-alt-d" => "Ctrl + Alt + D".into(),
+            "ctrl-alt-space" => "Ctrl + Alt + Space".into(),
+            _ => "F8".into(),
+        }),
+    )
+    .show = |s| s.dictation.enabled;
+    b.row(K("dictation.source"), Some("dictation.sourceHint"), seg(&["local", "api"], |s| s.dictation.source.clone(), |s, v| s.dictation.source = v.into(), |l, v| dk(l, &format!("dictation.source.{v}"), v))).show = |s| s.dictation.enabled;
+    b.row(K("dictation.url"), None, text!("http://127.0.0.1:11434/v1", dictation.local_url)).show = |s| s.dictation.enabled && s.dictation.source != "api";
+    b.row(K("dictation.model"), Some("dictation.modelHint"), text!("gemma4:e2b", dictation.local_model)).show = |s| s.dictation.enabled && s.dictation.source != "api";
+    b.row(K("dictation.url"), Some("dictation.urlHint"), text!("https://…/v1", dictation.api_url)).show = |s| s.dictation.enabled && s.dictation.source == "api";
+    b.row(K("dictation.model"), None, text!("", dictation.api_model)).show = |s| s.dictation.enabled && s.dictation.source == "api";
+    b.row(K("dictation.apiKey"), None, Ctl::Secret("dictation_api_key")).show = |s| s.dictation.enabled && s.dictation.source == "api";
 
     // ------------------------------------------------ Accounts & keys
     b.tab = Tab::Accounts;
@@ -1251,6 +1715,21 @@ fn build() -> Table {
         }
         for (secret, label) in fields {
             b.row(K(label), None, Ctl::Secret(secret));
+        }
+        if name == "MiniMax" {
+            b.row(
+                K("settings.minimaxRegion"),
+                Some("settings.minimaxRegionHint"),
+                Ctl::Seg {
+                    values: &["cn", "global"],
+                    get: |s| s.providers.minimax_region.clone(),
+                    set: |s, v| s.providers.minimax_region = v.into(),
+                    name: |l, v| tr(l, if v == "global" { "minimax.region.global" } else { "minimax.region.cn" }).to_string(),
+                    dot: None,
+                },
+            );
+            // Key state / full readable error (the tile's message may not fit on a small widget).
+            b.row(Label::None, None, Ctl::Info(minimax_status, None));
         }
     }
     b.sec(K("settings.otherAccounts"), None);
@@ -1286,6 +1765,8 @@ fn build() -> Table {
     b.sec(K("settings.rule1"), Some("settings.rule1Desc"));
     b.row(K("common.enabled"), None, Ctl::Rule("preMeetingPause", |s| s.automations.pre_meeting_pause.enabled, |s, v| s.automations.pre_meeting_pause.enabled = v));
     b.row(K("settings.minutesBefore"), None, Ctl::Text(number!("2", 0, 120, u32, automations.pre_meeting_pause.minutes)));
+    b.sec(K("media.playing"), None);
+    b.row(K("settings.trackToast"), None, toggle!(automations.track_toast));
     b.sec(K("settings.aiQuotaRestored"), None);
     b.row(K("common.enabled"), None, toggle!(automations.ai_reset.enabled));
     b.row(K("settings.aiQuotaSound"), None, toggle!(automations.ai_reset.sound));
@@ -1294,6 +1775,7 @@ fn build() -> Table {
     b.row(Raw("Gemini"), None, toggle!(automations.ai_reset.gemini));
     b.row(Raw("Antigravity"), None, toggle!(automations.ai_reset.antigravity));
     b.row(Raw("GLM (Z.ai)"), None, toggle!(automations.ai_reset.glm));
+    b.row(Raw("MiniMax"), None, toggle!(automations.ai_reset.minimax));
     b.sec(K("settings.rule2"), Some("settings.rule2Desc"));
     b.row(K("common.enabled"), None, Ctl::Rule("aiLimitWarning", |s| s.automations.ai_limit_warning.enabled, |s, v| s.automations.ai_limit_warning.enabled = v));
     b.row(
@@ -1327,7 +1809,7 @@ fn build() -> Table {
         Ctl::Text(Field {
             get: |s| s.automations.renewal_reminder.keywords.join(", "),
             set: |s, v| s.automations.renewal_reminder.keywords = v.split(',').map(str::trim).filter(|k| !k.is_empty()).map(String::from).collect(),
-            placeholder: "renewal, subscription",
+            placeholder: "settings.keywordsPlaceholder",
         }),
     );
     b.sec(K("settings.testing"), None);
@@ -1452,8 +1934,15 @@ pub enum Do {
     Test(&'static str),
     /// A recipe's layout, to save and load.
     Layout(Vec<Item>),
+    Preset(String, Option<Box<Settings>>),
+    /// Portable JSON layout/settings export dialog request (owner HWND).
+    ExportLayout(isize),
+    /// Portable JSON layout/settings import dialog request (owner HWND).
+    ImportLayout(isize),
     /// « Install and restart »: the verified installer.
     Install(std::path::PathBuf),
+    /// Open (and keep open) the real Hidden Icons flyout on the dock while adjusting its icon size.
+    PreviewTray,
 }
 
 pub struct Out {
@@ -1475,11 +1964,14 @@ struct Pending {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Focus {
     Search,
+    Preset,
     /// A text field: row, which of a pair.
     Field(usize, u8),
     Place(Custom),
     Modules,
     Launcher,
+    /// Settings › AI Chat: the name of a model to download.
+    LocalModel,
 }
 
 /// A city or mosque found by the place search.
@@ -1521,10 +2013,24 @@ struct State {
     place: String,
     place_due: Option<Instant>,
     modules: String,
+    /// Settings › AI Chat: the model name typed, the model whose « Remove » waits for its second click, when the tab
+    /// asks for the local status again, and how many times it asked (the AIs' own state is asked every 5th time).
+    local_model: String,
+    local_remove: Option<String>,
+    ai_poll: Option<Instant>,
+    ai_ticks: u32,
+    color_end: bool,
+    wall_screen: usize,
+    inner_w: f32,
+    picked: Option<(String, [f32; 3])>,
     /// Gaming: the « Launcher » sub-tab shows; the app looked for there, and the last one asked.
     launcher: bool,
     app: String,
     app_asked: String,
+    preset_name: String,
+    presets: crate::presets::Presets,
+    preset_error: bool,
+    remove_preset: Option<String>,
     confirm: Option<usize>,
     sound_picker_open: bool,
     tested: Option<(&'static str, String)>,
@@ -1545,50 +2051,35 @@ pub struct SettingsPanel {
 impl SettingsPanel {
     /// Centred on `work` (the main dock's monitor work area, physical px), at most 1000 x 680 CSS px.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(event_loop: &ActiveEventLoop, gpus: &mut Vec<Gpu>, work: RECT, scale: f64, lang: Lang, exclude: bool, secrets: Vec<String>, tab: Tab) -> Result<SettingsPanel, String> {
-        let room = |a: i32, b: i32| ((b - a) as f64 / scale) as f32 - 40.0;
-        let card = (W.min(room(work.left, work.right)).max(640.0), H.min(room(work.top, work.bottom)).max(420.0));
-        let (w, h) = ((card.0 as f64 * scale) as i32, (card.1 as f64 * scale) as i32);
+    pub fn new(event_loop: &ActiveEventLoop, gpus: &mut Vec<Gpu>, work: RECT, scale: f64, lang: Lang, topmost: bool, secrets: Vec<String>, tab: Tab) -> Result<SettingsPanel, String> {
+        let sx = scale * lucent_core::win32::stretch::over(&work);
+        let room = |a: i32, b: i32, s: f64| ((b - a) as f64 / s) as f32 - 40.0;
+        let card = (W.min(room(work.left, work.right, sx)).max(640.0), H.min(room(work.top, work.bottom, scale)).max(420.0));
+        let (w, h) = ((card.0 as f64 * sx) as i32, (card.1 as f64 * scale) as i32);
         let pos = ((work.left + work.right - w) / 2, (work.top + work.bottom - h) / 2);
-        let mut panel = Panel::new(event_loop, gpus, pos, card, RADIUS, lang, "LucentObsidianSettings", exclude)?;
+        let mut panel = Panel::new(event_loop, gpus, pos, card, RADIUS, lang, "LucentObsidianSettings", false)?;
+        panel.set_topmost(topmost);
         // Screen readers: the adapter must exist before the window is first shown.
         let access = crate::a11y::Access::new(event_loop, &panel.window);
         panel.show();
         // Text fields take the keyboard: Settings may be activated while it is open.
         crate::overlay::set_focusable(panel.hwnd, true);
         let hwnd = panel.hwnd.0 as isize;
-        let st = State {
-            screens: 1,
-            target: 0,
-            tab,
-            shown_tab: None,
-            query: String::new(),
-            focus: None,
-            edit: String::new(),
-            caret: Caret::default(),
-            zone: None,
-            refocused: false,
-            grip: [0.0; 4],
-            hot: Vec::new(),
-            jump: None,
-            flash: None,
-            place: String::new(),
-            place_due: None,
-            modules: String::new(),
-            launcher: true,
-            app: String::new(),
-            app_asked: String::new(),
-            confirm: None,
-            sound_picker_open: false,
-            tested: None,
-            secrets,
-            hwnd,
-            wraps: HashMap::new(),
-        };
+        let st = State::new(tab, secrets, hwnd);
         Ok(SettingsPanel { panel, st, wake: None, access })
     }
 
     /// Opened again (another « Settings »): to the front, on that tab.
+    pub fn set_presets(&mut self, result: Result<crate::presets::Presets, String>) {
+        self.st.preset_error = result.is_err();
+        if let Ok(presets) = result {
+            self.st.presets = presets;
+            self.st.preset_name.clear();
+            self.st.remove_preset = None;
+        }
+        self.panel.redraw();
+    }
+
     /// The screens with a bar, and the bar these settings edit (0 = all).
     pub fn set_screens(&mut self, screens: usize, target: usize) {
         if (self.st.screens, self.st.target) != (screens, target) {
@@ -1597,11 +2088,23 @@ impl SettingsPanel {
         }
     }
 
+    /// Whether Settings is currently showing the Widgets tab.
+    pub fn on_widgets_tab(&self) -> bool {
+        self.st.tab == Tab::Widgets
+    }
+
     pub fn show_tab(&mut self, tab: Option<Tab>) {
         if let Some(t) = tab {
             self.st.tab = t;
             self.st.launcher = true;
         }
+        crate::overlay::set_focusable(self.panel.hwnd, true);
+        self.panel.redraw();
+    }
+
+    /// Land on a row of the table: its tab, scrolled to it and outlined briefly (a widget's « Set up »).
+    pub fn show_row(&mut self, row: usize) {
+        self.st.go(row);
         crate::overlay::set_focusable(self.panel.hwnd, true);
         self.panel.redraw();
     }
@@ -1677,14 +2180,17 @@ impl SettingsPanel {
         let dark = theme::theme("obsidian", &s.accent);
         let look = Style { settings: style.settings, theme: &dark, size: style.size, lang };
         let st = &mut self.st;
+        let tab = st.tab;
         let mut frame = self.panel.draw(&look, data, |ui, r| st.paint(ui, r, &mut s, data, &mut p, lang));
         frame.acts.append(&mut p.acts);
         let title = lucent_core::i18n::ui_dyn(lang, "settings.title").unwrap_or("Lucent");
-        self.access.update(title, &frame.a11y, self.panel.scale, self.panel.input.kb_focus);
-        if frame.moving || p.changed {
+        self.access.update(title, &frame.a11y, (self.panel.sx(), self.panel.scale), self.panel.input.kb_focus);
+        // The sidebar is drawn before its click is read: a new page needs one more frame to light its row.
+        if frame.moving || p.changed || self.st.tab != tab {
             self.panel.redraw();
         }
-        self.wake = [self.st.place_due, self.st.flash.map(|(_, at)| at + FLASH)].into_iter().flatten().min();
+        let ai_poll = self.st.ai_poll.filter(|_| self.st.tab == Tab::AiChat);
+        self.wake = [self.st.place_due, self.st.flash.map(|(_, at)| at + FLASH), ai_poll].into_iter().flatten().min();
         Out { frame, changed: p.changed.then_some(s), close: p.close, cmds: p.cmds }
     }
 }
@@ -1738,7 +2244,7 @@ fn pill_w(ui: &mut Ui, label: &str, dot: bool) -> f32 {
 }
 
 fn sound_themes() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
-    PRESETS[ORIGINAL_THEME_COUNT..].iter().chain(&PRESETS[..ORIGINAL_THEME_COUNT]).copied()
+    PRESETS[ORIGINAL_THEME_COUNT..].iter().chain(&PRESETS[..ORIGINAL_THEME_COUNT]).copied().chain([("lucent-original", "Lucent Original", "Lucent 原声")])
 }
 
 fn sound_theme_label(id: Option<&str>, lang: Lang) -> String {
@@ -1756,21 +2262,67 @@ fn pills_h(lines: usize) -> f32 {
     lines as f32 * PILL_H + lines.saturating_sub(1) as f32 * 6.0
 }
 
+/// The 2.x look's white veils and hairlines at alpha `a`: dark on a light theme, where white would not show.
+fn veil(t: &theme::Theme, a: f32) -> Rgba {
+    let ink = if t.text[0] > 0.5 { 1.0 } else { 0.0 };
+    [ink, ink, ink, a]
+}
+
+/// A recessed area (sidebar, segmented track): black at alpha `a`, a third of it on a light theme.
+fn sink(t: &theme::Theme, a: f32) -> Rgba {
+    [0.0, 0.0, 0.0, if t.text[0] > 0.5 { a } else { a / 3.0 }]
+}
+
+/// The hue track over a slider's: six 60° bands, red to red.
+fn rainbow(ui: &mut Ui, track: [f32; 4], cy: f32, rtl: bool) {
+    let bw = track[2] / 6.0;
+    // The rounded ends first, 4 px longer: the square pieces cover their inner corners.
+    for k in [0, 5, 1, 2, 3, 4] {
+        let h = |d: f64| theme::hex(&hue_hex(k as f64 * 60.0 + d)).unwrap_or([1.0; 4]);
+        let x = track[0] + if rtl { track[2] - (k + 1) as f32 * bw } else { k as f32 * bw };
+        let (a, z) = if rtl { (h(60.0), h(0.0)) } else { (h(0.0), h(60.0)) };
+        let (l, r) = match k {
+            1..=4 => (0.5, 0.5),
+            _ if (k == 0) != rtl => (0.0, 4.0),
+            _ => (4.0, 0.0),
+        };
+        ui.quad(Quad::new(x - l, cy - 4.0, bw + l + r, 8.0, a).radius(if l + r > 1.0 { 4.0 } else { 0.0 }).ramp(1.0, [0.0, 0.5, 1.0], [a, h(30.0), z]));
+    }
+}
+
 /// Pills `(label, swatch, on)` in `area`, wrapped onto lines; `end`: a single line packed toward the reading end.
 /// The one clicked.
 fn pills(ui: &mut Ui, area: [f32; 4], items: &[(String, Option<Rgba>, bool)], end: bool) -> Option<usize> {
+    pills_in(ui, area, items, end, false)
+}
+
+/// `seg`: a choice of one on a single line is a 2.x segmented control (one dark track, the pick lit with a hairline).
+pub(crate) fn pills_in(ui: &mut Ui, area: [f32; 4], items: &[(String, Option<Rgba>, bool)], end: bool, seg: bool) -> Option<usize> {
     let t = ui.t().clone();
     let widths: Vec<f32> = items.iter().map(|(l, d, _)| pill_w(ui, l, d.is_some())).collect();
     let (pos, lines) = wrap(&widths, area[2]);
     let total = widths.iter().sum::<f32>() + 6.0 * widths.len().saturating_sub(1) as f32;
     let shift = if end && lines == 1 { (area[2] - total).max(0.0) } else { 0.0 };
+    let seg = seg && lines == 1;
+    if seg {
+        let x = ui.at(area, shift - 3.0, total + 6.0);
+        ui.quad(Quad::new(x, area[1] - 3.0, total + 6.0, PILL_H + 6.0, sink(&t, 0.22)).radius(PILL_H / 2.0 + 3.0).border(1.0, veil(&t, 0.08)));
+    }
     let mut hit = None;
     for (k, ((label, dot, on), (off, line))) in items.iter().zip(pos).enumerate() {
         let w = widths[k];
         let b = [ui.at(area, shift + off, w), area[1] + line as f32 * (PILL_H + 6.0), w, PILL_H];
-        let fill = if *on { t.accent } else if ui.hovered(b) { t.card_hover } else { t.track };
-        ui.quad(Quad::new(b[0], b[1], w, PILL_H, fill).radius(PILL_H / 2.0));
-        let ink = if *on { theme::ink_on(t.accent) } else { t.text };
+        if seg {
+            if *on {
+                ui.quad(Quad::new(b[0], b[1], w, PILL_H, veil(&t, 0.13)).radius(PILL_H / 2.0).border(1.0, veil(&t, 0.16)));
+            } else if ui.hovered(b) {
+                ui.quad(Quad::new(b[0], b[1], w, PILL_H, veil(&t, 0.05)).radius(PILL_H / 2.0));
+            }
+        } else {
+            let fill = if *on { t.accent } else if ui.hovered(b) { t.card_hover } else { t.track };
+            ui.quad(Quad::new(b[0], b[1], w, PILL_H, fill).radius(PILL_H / 2.0));
+        }
+        let ink = if *on && !seg { theme::ink_on(t.accent) } else if seg && !*on { t.muted } else { t.text };
         let mut start = 0.0;
         if let Some(c) = dot {
             let d = 12.0;
@@ -1790,6 +2342,49 @@ fn pills(ui: &mut Ui, area: [f32; 4], items: &[(String, Option<Rgba>, bool)], en
 }
 
 impl State {
+    fn new(tab: Tab, secrets: Vec<String>, hwnd: isize) -> State {
+        State {
+            screens: 1,
+            target: 0,
+            tab,
+            shown_tab: None,
+            query: String::new(),
+            focus: None,
+            edit: String::new(),
+            caret: Caret::default(),
+            zone: None,
+            refocused: false,
+            grip: [0.0; 4],
+            hot: Vec::new(),
+            jump: None,
+            flash: None,
+            place: String::new(),
+            place_due: None,
+            modules: String::new(),
+            local_model: String::new(),
+            local_remove: None,
+            ai_poll: None,
+            ai_ticks: 0,
+            color_end: false,
+            wall_screen: 0,
+            inner_w: 560.0,
+            picked: None,
+            launcher: true,
+            app: String::new(),
+            app_asked: String::new(),
+            presets: Default::default(),
+            preset_name: String::new(),
+            preset_error: false,
+            remove_preset: None,
+            confirm: None,
+            sound_picker_open: false,
+            tested: None,
+            secrets,
+            hwnd,
+            wraps: HashMap::new(),
+        }
+    }
+
     fn wrap_text(&mut self, ui: &mut Ui, text: &str, size: f32, w: f32) -> Vec<String> {
         let key = (format!("{size}|{text}"), w.to_bits());
         if let Some(l) = self.wraps.get(&key) {
@@ -1827,6 +2422,9 @@ impl State {
             Ctl::Secret(name) => {
                 if !v.trim().is_empty() {
                     p.acts.push(Act::Secret(name, v));
+                    if self.tab == Tab::AiChat {
+                        p.acts.push(Act::ChatAis);
+                    }
                 }
                 return;
             }
@@ -1849,6 +2447,16 @@ impl State {
             }
         }
         self.focus = None;
+    }
+
+    fn save_preset(&mut self, s: &Settings, p: &mut Pending) {
+        let name = self.preset_name.trim();
+        self.preset_error = name.is_empty() || name.chars().count() > 64 || self.presets.contains_key(name);
+        if !self.preset_error {
+            self.focus = None;
+            self.confirm = None;
+            p.cmds.push(Do::Preset(name.into(), Some(Box::new(s.clone()))));
+        }
     }
 
     fn focus_on(&mut self, f: Focus, initial: String, s: &mut Settings, p: &mut Pending) {
@@ -1886,15 +2494,19 @@ impl State {
                                 self.go(i);
                             }
                         }
+                        Focus::Preset => self.save_preset(s, p),
                         Focus::Place(_) => self.place_due = Some(Instant::now()),
+                        Focus::LocalModel => self.pull_local(p),
                         _ => {}
                     }
                     return;
                 }
                 let buf = match f {
                     Focus::Search => &mut self.query,
+                    Focus::Preset => &mut self.preset_name,
                     Focus::Place(_) => &mut self.place,
                     Focus::Launcher => &mut self.app,
+                    Focus::LocalModel => &mut self.local_model,
                     _ => &mut self.modules,
                 };
                 match k {
@@ -1941,20 +2553,32 @@ impl State {
         let t = ui.t().clone();
         // Matte see-through column: the window's frosted glass shows, only a faint veil on it; the pane beside it
         // carries the solid surface (System Settings: tinted sidebar, opaque content).
-        let col = [ui.at(r, 0.0, SIDE), r[1], SIDE, r[3]];
-        let pane_col = [ui.at(r, SIDE, r[2] - SIDE), r[1], r[2] - SIDE, r[3]];
-        ui.clipped(col, |ui| ui.quad(Quad::new(r[0], r[1], r[2], r[3], [1.0, 1.0, 1.0, 0.05]).radius(RADIUS)));
-        ui.clipped(pane_col, |ui| ui.quad(Quad::new(r[0], r[1], r[2], r[3], [t.card[0], t.card[1], t.card[2], t.card[3].max(0.82)]).radius(RADIUS)));
-        ui.quad(Quad::new(ui.at(r, SIDE - 1.0, 1.0), r[1], 1.0, r[3], t.track));
+        // 2.x look: one solid window, the sidebar a floating card inset by 8 (radius concentric: 26 - 8).
+        ui.quad(Quad::new(r[0], r[1], r[2], r[3], [t.card[0], t.card[1], t.card[2], t.card[3].max(0.82)]).radius(RADIUS));
         let sb = [ui.at(r, 8.0, SIDE - 16.0), r[1] + 8.0, SIDE - 16.0, r[3] - 16.0];
+        ui.quad(Quad::new(sb[0], sb[1], sb[2], sb[3], sink(&t, 0.16)).radius(RADIUS - 8.0).border(1.0, veil(&t, 0.08)));
         let pad = 14.0;
         let iw = sb[2] - 2.0 * pad;
-        let title = tr(lang, "settings.title");
+        let title = "Lucent";
         let ty = sb[1] + 28.0;
-        let tw = ui.measure(title, 17.0, 600).min(iw);
+        let tw = ui.measure(title, 16.0, 700).min(iw);
         let tx = ui.at(sb, pad, tw);
-        ui.label(title, 17.0, 600, tx, tw, ty, Align::Start, t.text);
+        ui.label(title, 16.0, 700, tx, tw, ty, Align::Start, t.text);
         self.grip = [tx - 6.0, ty - 16.0, tw + 12.0, 32.0];
+        // The update check, then the version chip, beside the name (2.x header).
+        let b = [ui.at(sb, pad + tw + 4.0, 24.0), ty - 12.0, 24.0, 24.0];
+        self.hot.push(b);
+        if ui.icon_button(b, glyph::REFRESH, 11.0, t.muted, None) {
+            // The check runs where its answer shows.
+            p.acts.push(Act::UpdateCheck);
+            self.tab = Tab::About;
+            self.confirm = None;
+        }
+        let v = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let vw = ui.measure(&v, 10.5, 600) + 12.0;
+        let vx = ui.at(sb, pad + tw + 32.0, vw);
+        ui.quad(Quad::new(vx, ty - 9.0, vw, 18.0, veil(&t, 0.06)).radius(9.0).border(1.0, veil(&t, 0.1)));
+        ui.label_ltr(&v, 10.5, 600, vx, vw, ty, Align::Center, t.muted);
         let f = [ui.at(sb, pad, iw), ty + 24.0, iw, FIELD_H];
         let focused = self.focus == Some(Focus::Search);
         ui.text_field(f, &self.query, tr(lang, "settings.search"), focused.then_some(&mut self.caret), 12.5);
@@ -1966,7 +2590,7 @@ impl State {
             self.focus_on(Focus::Search, String::new(), s, p);
         }
         let top = f[1] + FIELD_H + 12.0;
-        let bottom = sb[1] + sb[3] - 40.0;
+        let bottom = sb[1] + sb[3] - 8.0;
         let area = [sb[0] + 6.0, top, sb[2] - 12.0, bottom - top];
         if !self.query.trim().is_empty() {
             let hits = search(lang, &self.query);
@@ -1996,16 +2620,17 @@ impl State {
             ui.clipped(area, |ui| {
                 let mut y = top;
                 for (group, items) in NAV {
-                    ui.label(tr(lang, group), 10.5, 600, ui.at(sb, pad, iw), iw, y + 8.0, Align::Start, t.faint);
+                    ui.label(&tr(lang, group).to_uppercase(), 10.0, 600, ui.at(sb, pad, iw), iw, y + 8.0, Align::Start, t.faint);
                     y += 20.0;
                     for &tab in items.iter() {
                         let row = [area[0], y, area[2], 32.0];
                         self.hot.push(row);
                         let on = tab == self.tab;
+                        // 2.x: the current tab is a lit glass row with a hairline, never an accent fill.
                         if on {
-                            ui.quad(Quad::new(row[0], row[1], row[2], row[3], t.accent).radius(8.0));
+                            ui.quad(Quad::new(row[0], row[1], row[2], row[3], veil(&t, 0.09)).radius(10.0).border(1.0, veil(&t, 0.12)));
                         } else if ui.hovered(row) {
-                            ui.quad(Quad::new(row[0], row[1], row[2], row[3], t.card_hover).radius(8.0));
+                            ui.quad(Quad::new(row[0], row[1], row[2], row[3], veil(&t, 0.05)).radius(10.0));
                         }
                         // Icon tile: 22 px, its corners rounded in the picture (≈ radius 6: row 8 - padding 5, concentric).
                         let tile = [ui.at(row, 6.0, 22.0), y + 5.0, 22.0, 22.0];
@@ -2013,7 +2638,7 @@ impl State {
                             ui.quad(Quad::new(tile[0], tile[1], tile[2], tile[3], nav_tint(tab)).radius(6.0));
                         }
                         let lw = row[2] - 44.0;
-                        ui.label(tab_label(lang, tab), 12.5, if on { 600 } else { 500 }, ui.at(row, 36.0, lw), lw, y + 16.0, Align::Start, if on { theme::ink_on(t.accent) } else { t.text });
+                        ui.label(tab_label(lang, tab), 12.5, if on { 600 } else { 500 }, ui.at(row, 36.0, lw), lw, y + 16.0, Align::Start, t.text);
                         if ui.clicked(row) {
                             pick = Some(tab);
                         }
@@ -2026,18 +2651,6 @@ impl State {
                 self.tab = tab;
                 self.confirm = None;
             }
-        }
-        // Version, and the update check beside it.
-        let fy = sb[1] + sb[3] - 22.0;
-        let v = format!("v{}", env!("CARGO_PKG_VERSION"));
-        ui.label(&v, 11.0, 500, ui.at(sb, pad, iw - 30.0), iw - 30.0, fy, Align::Start, t.faint);
-        let b = [ui.at(sb, sb[2] - pad - 26.0, 26.0), fy - 13.0, 26.0, 26.0];
-        self.hot.push(b);
-        if ui.icon_button(b, glyph::REFRESH, 11.0, t.muted, None) {
-            // The check runs where its answer shows.
-            p.acts.push(Act::UpdateCheck);
-            self.tab = Tab::About;
-            self.confirm = None;
         }
     }
 
@@ -2057,6 +2670,18 @@ impl State {
             if rule == *tested {
                 return Some((line.clone(), true));
             }
+        }
+        if matches!(row.label, Label::Key("settings.searchHotkey")) && lucent_core::win32::sentinel::search_hotkey_status() == "taken" {
+            return Some((tr(lang, "settings.searchHotkeyTaken").to_string(), true));
+        }
+        if matches!(row.label, Label::Key("dictation.hotkey")) && lucent_core::win32::sentinel::dictation_hotkey_taken() {
+            return Some((tr(lang, "dictation.hotkeyTaken").to_string(), true));
+        }
+        if matches!(row.label, Label::Key("sysmenu.bulge" | "settings.iconMagnify")) && crate::motion::reduced() {
+            return Some((lucent_core::i18n::bi(lang, "En pause : les effets d'animation de Windows sont désactivés", "Paused: Windows' animation effects are off").to_string(), true));
+        }
+        if matches!(row.label, Label::Bi(_, "Glass notch over games")) {
+            return Some((lucent_core::i18n::bi(lang, "Réduit un peu les images par seconde, et NVIDIA ne peut plus enregistrer le jeu", "Lowers the frame rate a little, and NVIDIA can no longer record the game").to_string(), false));
         }
         row.hint.map(|h| (tr(lang, h).to_string(), false))
     }
@@ -2123,9 +2748,9 @@ impl State {
                 (width, PILL_H)
             }
             Ctl::Rule(..) => (46.0 + 10.0 + pill_w(ui, tr(lang, "common.test"), false), PILL_H),
-            // The accent hue keeps its rainbow track; every other slider is a dial on its own line.
+            // The accent hue keeps its rainbow track beside its label; every other slider takes its own line.
             Ctl::Slider { get, .. } if get as usize == (accent_hue as GetF) as usize => (250.0, 20.0),
-            Ctl::Slider { .. } => (f32::MAX, DIAL_H),
+            Ctl::Slider { .. } => (f32::MAX, 20.0),
             Ctl::Text(_) => (260.0, FIELD_H),
             Ctl::Pair(..) => (308.0, FIELD_H),
             Ctl::Secret(_) => (300.0, FIELD_H),
@@ -2143,6 +2768,7 @@ impl State {
                 (tw + bw, PILL_H)
             }
             Ctl::Custom(k) => (f32::MAX, self.custom_h(k, s, c)),
+            Ctl::Cards { values, .. } => (f32::MAX, looks::cards_h(values.len())),
         }
     }
 
@@ -2176,7 +2802,7 @@ impl State {
                 FIELD_H + 12.0 + if found > 0.0 { found * 36.0 + 8.0 } else { 0.0 } + (n.div_ceil(GAME_COLS) as f32 * GAME_H).max(48.0)
                     + if c.data.get("games:hidden").as_u64().unwrap_or(0) > 0 { PILL_H + 10.0 } else { 0.0 }
             }
-            Custom::Recipes => RECIPES.len() as f32 * 62.0 + if self.confirm.is_some() { 74.0 } else { 0.0 },
+            Custom::Recipes => FIELD_H + 12.0 + self.presets.len() as f32 * 38.0 + if self.preset_error { 24.0 } else { 0.0 } + RECIPES.len() as f32 * 62.0 + if self.confirm.is_some() { 74.0 } else { 0.0 },
             Custom::Update => {
                 let v = c.data.get("update");
                 let notes = update_notes(v).len() as f32;
@@ -2184,6 +2810,12 @@ impl State {
             }
             Custom::Diagnostics => crate::diag::summary(s, c.lang).len() as f32 * 22.0 + 10.0 + PILL_H,
             Custom::Screens => if s.bars_per_screen && self.screens > 1 { PILL_H } else { 0.0 },
+            Custom::TraySize => 28.0,
+            Custom::BarColor => looks::PICKER_H,
+            Custom::WallScreens => if self.screens > 1 { PILL_H } else { 0.0 },
+            Custom::Walls(g) => looks::walls_h(g, self.inner_w, s, c.data),
+            Custom::AiAccounts => AI_NOTE + lucent_core::providers::chat::CHAT_AIS.len() as f32 * AI_ROW,
+            Custom::LocalAi => local_items(c.data.get("local-ai")).iter().map(LocalItem::h).sum(),
             Custom::Weather | Custom::Prayer => {
                 let mut h = 22.0 + FIELD_H;
                 if self.focus == Some(Focus::Place(k)) {
@@ -2208,6 +2840,10 @@ impl State {
         let text_h = if labelled { 18.0 + hint_lines as f32 * 15.0 } else { 0.0 };
         if below {
             let ch = self.below_h(ui, row, inner, s, c);
+            // An unlabelled control with nothing to show (one screen: no per-screen picker) takes no room.
+            if !labelled && ch <= 0.0 {
+                return Geo { h: 0.0, pair: 0, below, ctl: (inner, 0.0), label_w };
+            }
             let h = 14.0 + if labelled { text_h + 10.0 } else { 0.0 } + ch + 14.0;
             Geo { h, pair: 0, below, ctl: (inner, ch), label_w }
         } else {
@@ -2224,17 +2860,26 @@ impl State {
         let pane = [ui.at(r, off0, pw), r[1], pw, r[3]];
         let hy = r[1] + 36.0;
         let title = tab_label(lang, self.tab);
-        ui.label(title, 20.0, 600, ui.at(pane, 0.0, pw - 48.0), pw - 48.0, hy, Align::Start, t.text);
+        let pin_label = tr(lang, "settings.alwaysOnTop");
+        let label_w = ui.measure(pin_label, 12.5, 500).min(pw * 0.4);
+        let pin_w = label_w + 8.0 + 34.0;
+        let pin_off = pw - 44.0 - pin_w;
+        let title_w = pin_off - 12.0;
+        ui.label(title, 20.0, 600, ui.at(pane, 0.0, title_w), title_w, hy, Align::Start, t.text);
+        ui.label(pin_label, 12.5, 500, ui.at(pane, pin_off, label_w), label_w, hy, Align::Start, t.muted);
+        self.hot.push([ui.at(pane, pin_off, pin_w), hy - 16.0, pin_w, 32.0]);
+        if ui.toggle(ui.at(pane, pin_off + label_w + 8.0, 34.0), hy, s.settings_always_on_top) {
+            s.settings_always_on_top = !s.settings_always_on_top;
+            p.changed = true;
+        }
         let close = [ui.at(pane, pw - 32.0, 32.0), hy - 16.0, 32.0, 32.0];
         self.hot.push(close);
         if ui.icon_button(close, glyph::CLOSE, 13.0, t.muted, None) {
             p.close = true;
         }
-        // Title bar over the pane, closed by a hairline (the template's header).
-        ui.quad(Quad::new(ui.at(r, SIDE, r[2] - SIDE), r[1] + 60.0, r[2] - SIDE, 1.0, t.track));
         let mut area = [pane[0], r[1] + 72.0, pw, r[3] - 72.0 - 8.0];
         if self.tab == Tab::Gaming {
-            let tabs = [(LAUNCHER.to_string(), None, self.launcher), (lucent_core::i18n::bi(lang, "Performances", "Performance").to_string(), None, !self.launcher)];
+            let tabs = [(tr(lang, LAUNCHER_KEY).to_string(), None, self.launcher), (lucent_core::i18n::bi(lang, "Performances", "Performance").to_string(), None, !self.launcher)];
             let bar = [area[0], area[1], pw, PILL_H];
             self.hot.push(bar);
             if let Some(k) = pills(ui, bar, &tabs, false) {
@@ -2247,35 +2892,21 @@ impl State {
         }
         // Room for the scroll thumb at the reading end.
         let cw = pw - 10.0;
+        self.inner_w = cw - 2.0 * INSET;
         let tb = table();
         // Sizes first: the cards are drawn behind their rows.
         let mut blocks: Vec<(String, Vec<String>, Vec<(usize, Geo)>)> = Vec::new();
         let tab = self.tab;
         for (si, sec) in tb.secs.iter().enumerate().filter(|(_, x)| x.tab == tab && (tab != Tab::Gaming || is_launcher(x) == self.launcher)).collect::<Vec<_>>() {
-            let desc = self.sec_desc(sec, s, lang).map(|d| self.wrap_text(ui, &d, 12.0, cw - 4.0)).unwrap_or_default();
+            let desc = self.sec_desc(sec, s, lang).map(|d| self.wrap_text(ui, &d, 12.0, cw - 2.0 * INSET)).unwrap_or_default();
             let mut rows = Vec::new();
             let shown: Vec<usize> = tb.rows.iter().enumerate().filter(|(_, x)| x.sec == si && (x.show)(s)).map(|(i, _)| i).collect();
-            let is_dial = |me: &mut Self, ui: &mut Ui, i: usize| matches!(tb.rows[i].ctl, Ctl::Slider { .. }) && me.natural(ui, &tb.rows[i], s, c).0 == f32::MAX;
-            let mut k = 0;
-            while k < shown.len() {
-                let i = shown[k];
-                // Two dials in a row sit side by side, each on half the card.
-                if k + 1 < shown.len() && is_dial(self, ui, i) && is_dial(self, ui, shown[k + 1]) {
-                    let mut a = self.geo(ui, &tb.rows[i], cw / 2.0, s, c);
-                    let mut b = self.geo(ui, &tb.rows[shown[k + 1]], cw / 2.0, s, c);
-                    let h = a.h.max(b.h);
-                    (a.h, a.pair, b.h, b.pair) = (h, 1, h, 2);
-                    rows.push((i, a));
-                    rows.push((shown[k + 1], b));
-                    k += 2;
-                    continue;
-                }
+            for i in shown {
                 rows.push((i, self.geo(ui, &tb.rows[i], cw, s, c)));
-                k += 1;
             }
             blocks.push((sec.title.text(lang), desc, rows));
         }
-        let head_h = |desc: &Vec<String>| 30.0 + desc.len() as f32 * 16.0 + if desc.is_empty() { 0.0 } else { 6.0 };
+        let head_h = |desc: &Vec<String>| 34.0 + desc.len() as f32 * 16.0 + if desc.is_empty() { 0.0 } else { 6.0 };
         let content: f32 = blocks.iter().map(|(_, d, rows)| head_h(d) + rows.iter().filter(|(_, g)| g.pair != 2).map(|(_, g)| g.h).sum::<f32>() + 18.0).sum();
         let id = ui.id(PANE);
         if self.shown_tab != Some(self.tab) {
@@ -2284,7 +2915,22 @@ impl State {
                 p.acts.push(Act::Poke(Need::Games));
                 p.acts.push(Act::GameHidden);
             }
+            if self.tab == Tab::Wallpaper {
+                p.acts.push(Act::Poke(Need::Wallpapers));
+            }
+            self.ai_poll = None;
+            self.ai_ticks = 0;
             ui.input.scroll.remove(&id);
+        }
+        // AI Chat asks at once, then every 3 s while it shows (a download also reports by itself).
+        if self.tab == Tab::AiChat && self.ai_poll.is_none_or(|t| Instant::now() >= t) {
+            p.acts.push(Act::LocalStatus);
+            // The AIs' state runs each CLI's own check: less often.
+            if self.ai_ticks % 5 == 0 {
+                p.acts.push(Act::ChatAis);
+            }
+            self.ai_ticks += 1;
+            self.ai_poll = Some(Instant::now() + Duration::from_secs(3));
         }
         let card_x = ui.at(area, 0.0, cw);
         // The scroll thumb's strip at the reading end.
@@ -2293,21 +2939,20 @@ impl State {
         ui.scroll(PANE, area, content, |ui, off| {
             let mut y = area[1] - off;
             for (title, desc, rows) in &blocks {
-                let tx = ui.at(area, 4.0, cw - 8.0);
-                ui.label(title, 14.0, 600, tx, cw - 8.0, y + 16.0, Align::Start, t.text);
+                // 2.x: one card per section, its title and description inside, a hairline border.
+                let card_h: f32 = head_h(desc) + rows.iter().filter(|(_, g)| g.pair != 2).map(|(_, g)| g.h).sum::<f32>();
+                ui.quad(Quad::new(card_x, y, cw, card_h, t.card).radius(CARD_R).border(1.0, veil(&t, 0.08)));
+                // Clipped to the visible pane: a card scrolled up must not cover the title bar.
+                let (top, bottom) = (y.max(area[1]), (y + card_h).min(area[1] + area[3]));
+                if bottom > top {
+                    cards.push([card_x, top, cw, bottom - top]);
+                }
+                let tx = ui.at(area, INSET, cw - 2.0 * INSET);
+                ui.label(title, 13.5, 600, tx, cw - 2.0 * INSET, y + 22.0, Align::Start, t.text);
                 for (n, l) in desc.iter().enumerate() {
-                    ui.label(l, 12.0, 400, tx, cw - 4.0, y + 36.0 + n as f32 * 16.0, Align::Start, t.muted);
+                    ui.label(l, 12.0, 400, tx, cw - 2.0 * INSET, y + 40.0 + n as f32 * 16.0, Align::Start, t.muted);
                 }
                 y += head_h(desc);
-                let card_h: f32 = rows.iter().filter(|(_, g)| g.pair != 2).map(|(_, g)| g.h).sum();
-                if card_h > 0.0 {
-                    ui.quad(Quad::new(card_x, y, cw, card_h, t.card).radius(CARD_R));
-                    // Clipped to the visible pane: a card scrolled up must not cover the title bar.
-                    let (top, bottom) = (y.max(area[1]), (y + card_h).min(area[1] + area[3]));
-                    if bottom > top {
-                        cards.push([card_x, top, cw, bottom - top]);
-                    }
-                }
                 for (k, &(i, g)) in rows.iter().enumerate() {
                     let half = cw / 2.0;
                     let rect = match g.pair {
@@ -2315,7 +2960,7 @@ impl State {
                         2 => [ui.at([card_x, y, cw, g.h], half, half), y, half, g.h],
                         _ => [card_x, y, cw, g.h],
                     };
-                    if k > 0 && g.pair != 2 {
+                    if g.pair != 2 && g.h > 0.0 && rows[..k].iter().any(|(_, q)| q.h > 0.0) {
                         ui.hairline(card_x + INSET, y, cw - 2.0 * INSET);
                     }
                     if g.pair == 2 {
@@ -2383,7 +3028,7 @@ impl State {
         match row.ctl {
             Ctl::Toggle(get, set) => {
                 let on = get(s);
-                if ui.toggle_large(r[0], cy, on) {
+                if ui.toggle_large_id(i as u64 + 1, r[0], cy, on) {
                     set(s, !on);
                     p.changed = true;
                     p.acts.push(Act::DockSound(DockSound::Toggle));
@@ -2392,7 +3037,7 @@ impl State {
             Ctl::SoundTheme => self.sound_theme_control(ui, r, s, lang, p),
             Ctl::Rule(rule, get, set) => {
                 let on = get(s);
-                if ui.toggle_large(ui.at(r, r[2] - 46.0, 46.0), cy, on) {
+                if ui.toggle_large_id(i as u64 + 1, ui.at(r, r[2] - 46.0, 46.0), cy, on) {
                     set(s, !on);
                     p.changed = true;
                     p.acts.push(Act::DockSound(DockSound::Toggle));
@@ -2406,17 +3051,21 @@ impl State {
             Ctl::Seg { values, get, set, name, dot } => {
                 let cur = get(s);
                 let items: Vec<(String, Option<Rgba>, bool)> = values.iter().map(|v| (name(lang, v), dot.map(|d| d(v)), *v == cur)).collect();
-                if let Some(k) = pills(ui, r, &items, !below) {
+                if let Some(k) = pills_in(ui, r, &items, !below, true) {
                     if values[k] != cur {
                         set(s, values[k]);
                         p.changed = true;
                     }
                 }
             }
-            Ctl::Slider { get, set, min, max, step, fmt } if get as usize != (accent_hue as GetF) as usize => {
-                if let Some(nv) = dial(ui, 100 + i as u64, r, get(s), min, max, step, &fmt(lang, get(s)), t.accent) {
-                    set(s, nv);
-                    p.changed = true;
+            Ctl::Cards { values, get, set, name, sample } => {
+                let cur = get(s);
+                let items: Vec<(String, bool)> = values.iter().map(|v| (name(lang, v), *v == cur)).collect();
+                if let Some(k) = looks::cards(ui, r, &items, |ui, b, i| sample(ui, b, values[i], s)) {
+                    if values[k] != cur {
+                        set(s, values[k]);
+                        p.changed = true;
+                    }
                 }
             }
             Ctl::Slider { get, set, min, max, step, fmt } => {
@@ -2426,8 +3075,8 @@ impl State {
                 let track = [ui.at(r, 0.0, tw), cy - 2.0, tw, 4.0];
                 let frac = ((v - min) / (max - min)).clamp(0.0, 1.0) as f32;
                 let rtl = ui.rtl();
-                let rainbow = get as usize == (accent_hue as GetF) as usize;
-                if let Some(f) = ui.slider(100 + i as u64, track, frac, if rainbow { [0.0; 4] } else { t.accent }, rtl, (step / (max - min)) as f32) {
+                let hues = get as usize == (accent_hue as GetF) as usize;
+                if let Some(f) = ui.slider(100 + i as u64, track, frac, if hues { [0.0; 4] } else { t.accent }, rtl, (step / (max - min)) as f32) {
                     let nv = ((min + f as f64 * (max - min)) / step).round() * step;
                     let nv = nv.clamp(min, max);
                     if (nv - v).abs() > 1e-9 {
@@ -2435,15 +3084,8 @@ impl State {
                         p.changed = true;
                     }
                 }
-                if rainbow {
-                    // Six 60° bands, red -> red, then the knob in the chosen colour.
-                    let bw = tw / 6.0;
-                    for k in 0..6 {
-                        let h = |d: f64| theme::hex(&hue_hex(k as f64 * 60.0 + d)).unwrap_or([1.0; 4]);
-                        let x = track[0] + if rtl { tw - (k + 1) as f32 * bw } else { k as f32 * bw };
-                        let (a, z) = if rtl { (h(60.0), h(0.0)) } else { (h(0.0), h(60.0)) };
-                        ui.quad(Quad::new(x - 0.5, cy - 4.0, bw + 1.0, 8.0, a).radius(if k == 0 || k == 5 { 4.0 } else { 0.0 }).ramp(1.0, [0.0, 0.5, 1.0], [a, h(30.0), z]));
-                    }
+                if hues {
+                    rainbow(ui, track, cy, rtl);
                     let f = ((get(s) - min) / (max - min)).clamp(0.0, 1.0) as f32;
                     let kx = track[0] + if rtl { (1.0 - f) * tw } else { f * tw };
                     let c = theme::hex(&s.accent).unwrap_or([1.0; 4]);
@@ -2516,7 +3158,8 @@ impl State {
         let focused = self.focus == Some(Focus::Field(i, sub));
         // While typing, the field scrolls to keep the caret in view.
         let shown = if focused { self.edit.clone() } else { (f.get)(s) };
-        ui.text_field(r, &shown, f.placeholder, focused.then_some(&mut self.caret), 12.5);
+        let placeholder = ui_dyn(ui.cx.lang, f.placeholder).unwrap_or(f.placeholder);
+        ui.text_field(r, &shown, placeholder, focused.then_some(&mut self.caret), 12.5);
         if focused {
             self.zone = Some(r);
         }
@@ -2566,12 +3209,10 @@ impl State {
             Cmd::ResetHistory => p.cmds.push(Do::ResetHistory),
             Cmd::Url(u) => p.acts.push(Act::Open(u.into())),
             Cmd::DataFolder => p.acts.push(Act::Open(data_dir())),
+            Cmd::ExportLayout => p.cmds.push(Do::ExportLayout(self.hwnd)),
+            Cmd::ImportLayout => p.cmds.push(Do::ImportLayout(self.hwnd)),
             Cmd::StartImage => p.acts.push(Act::StartImage(self.hwnd, tr(lang, "startbtn.change").trim_end_matches('…').to_string())),
-            Cmd::ResetStartImage => {
-                if s.start_button_image_path.take().is_some() {
-                    p.changed = true;
-                }
-            }
+            Cmd::UseWindowsLogo | Cmd::ResetStartImage => p.changed |= s.use_builtin_start_icon(cmd == Cmd::UseWindowsLogo),
             Cmd::Forget(name) => p.acts.push(Act::Secret(name, String::new())),
             Cmd::SignIn(id) => p.acts.push(Act::SignIn(id)),
         }
@@ -2670,8 +3311,218 @@ impl State {
         }
     }
 
+    /// Settings › Widgets › Hidden icons size: − / slider / + in logical px; opens the real flyout on the dock.
+    fn tray_size_block(&mut self, ui: &mut Ui, r: [f32; 4], s: &mut Settings, p: &mut Pending) {
+        let t = ui.t().clone();
+        let rtl = ui.rtl();
+        let dock_size = theme::size(&s.size);
+        let min_px = MIN_TRAY_ICON_SIZE as f32;
+        let max_px = MAX_TRAY_ICON_SIZE as f32;
+        let cur_px = crate::widgets::tray::tray_icon_px(&dock_size, &s.tray_icon_size);
+
+        let bar = [r[0], r[1], r[2], 28.0];
+        let cy = (bar[1] + bar[3] / 2.0).round();
+        let btn_s = 26.0;
+        let readout_w = 50.0;
+        let minus = [ui.at(bar, 0.0, btn_s), cy - btn_s / 2.0, btn_s, btn_s];
+        let plus_off = bar[2] - readout_w - 8.0 - btn_s;
+        let plus = [ui.at(bar, plus_off, btn_s), cy - btn_s / 2.0, btn_s, btn_s];
+        let track_off = btn_s + 12.0;
+        let track_w = (plus_off - track_off - 12.0).max(40.0);
+        let track = [ui.at(bar, track_off, track_w), cy - 2.0, track_w, 4.0];
+
+        let mut next_px = None;
+        let mut interacted = false;
+        for (rect, label, delta) in [(minus, "−", -1.0f32), (plus, "+", 1.0f32)] {
+            ui.quad(Quad::new(rect[0], rect[1], rect[2], rect[3], if ui.hovered(rect) { t.card_hover } else { t.track }).radius(btn_s / 2.0));
+            ui.label_ltr(label, 14.0, 600, rect[0], rect[2], cy, Align::Center, t.text);
+            if ui.clicked(rect) {
+                interacted = true;
+                next_px = Some((cur_px + delta).clamp(min_px, max_px));
+            }
+        }
+        let frac = ((cur_px - min_px) / (max_px - min_px)).clamp(0.0, 1.0);
+        if let Some(f) = ui.slider(980, track, frac, t.accent, rtl, 1.0 / (max_px - min_px)) {
+            interacted = true;
+            next_px = Some((min_px + f * (max_px - min_px)).round().clamp(min_px, max_px));
+        }
+        if ui.input.active == Some(ui.id(980)) {
+            interacted = true;
+        }
+        if interacted {
+            p.cmds.push(Do::PreviewTray);
+        }
+        if let Some(px) = next_px {
+            if (px - cur_px).abs() >= 0.5 {
+                set_tray_icon_px(s, &dock_size, px);
+                p.changed = true;
+            }
+        }
+        let live_px = crate::widgets::tray::tray_icon_px(&dock_size, &s.tray_icon_size);
+        let readout = format!("{} px", live_px.round() as i32);
+        ui.label_ltr(&readout, 12.0, 600, ui.at(bar, bar[2] - readout_w, readout_w), readout_w, cy, if rtl { Align::Start } else { Align::End }, t.muted);
+    }
+
     /// Settings › About › Updates: the version, the state of the last check / download (`update` topic), the release
     /// notes, the download bar and the one action that fits the state.
+    /// Settings › AI Chat: one line per AI of the chat, its state (from `chat:ais`) and the one thing that connects it.
+    fn ai_accounts_block(&mut self, ui: &mut Ui, r: [f32; 4], c: &Ctx, p: &mut Pending) {
+        use lucent_core::providers::chat;
+        let lang = c.lang;
+        let t = ui.t().clone();
+        let ready: Vec<&str> = c.data.get("chat:ais").as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect();
+        let note = ui_fill(lang, "aichat.ranked", &[("date", chat::ARENA_DATE)]);
+        ui.label(&note, 11.5, 400, ui.at(r, 0.0, r[2]), r[2], r[1] + AI_NOTE / 2.0 - 4.0, Align::Start, t.muted);
+        for (n, id) in chat::CHAT_AIS.iter().enumerate() {
+            let y = r[1] + AI_NOTE + n as f32 * AI_ROW;
+            let cy = y + AI_ROW / 2.0;
+            let on = ready.contains(id);
+            let (action, via) = match *id {
+                "gemini" => (tr(lang, "aichat.getKey"), tr(lang, "aichat.viaGemini")),
+                "deepseek" | "glm" | "gemma" | "nemotron" => (tr(lang, "aichat.getKey"), tr(lang, "aichat.viaOpenRouter")),
+                "minimax" => (tr(lang, "aichat.addKey"), tr(lang, "account.minimax.key")),
+                other => (tr(lang, ["account.signIn.claude", "account.signIn.chatgpt", "account.signIn.antigravity"][["claude", "chatgpt", "antigravity"].iter().position(|a| *a == other).unwrap_or(0)]), tr(lang, "aichat.viaCli")),
+            };
+            // A ready AI needs nothing more: its button goes.
+            let aw = if on { 0.0 } else { ui.measure(action, 12.0, 600) + 16.0 };
+            let tw = r[2] - aw - 12.0;
+            ui.quad(Quad::new(ui.at(r, 0.0, 8.0), cy - 4.0, 8.0, 8.0, if on { crate::widgets::ui::GREEN } else { t.muted }).radius(4.0));
+            ui.label(&format!("{}. {}", n + 1, chat::chat_name(id)), 13.0, 600, ui.at(r, 16.0, tw - 16.0), tw - 16.0, cy - 8.0, Align::Start, t.text);
+            let model = chat::arena(id).map_or(String::new(), |(m, score)| format!(" · {m} · {score}"));
+            let state = format!("{} · {via}{model}", tr(lang, if on { "aichat.ready" } else { "aichat.notReady" }));
+            ui.label(&state, 11.5, 400, ui.at(r, 16.0, tw - 16.0), tw - 16.0, cy + 9.0, Align::Start, t.muted);
+            if !on && ui.pill_button(ui.at(r, r[2] - aw, aw), cy, action, 12.0, false).1 {
+                match *id {
+                    "gemini" => p.acts.push(Act::Open(GEMINI_KEY_URL.into())),
+                    "deepseek" | "glm" | "gemma" | "nemotron" => p.acts.push(Act::Open(OPENROUTER_KEY_URL.into())),
+                    "minimax" => p.acts.push(Act::Setup("minimax".into())),
+                    id => p.acts.push(Act::SignIn(id)),
+                }
+            }
+        }
+    }
+
+    /// Settings › AI Chat: Ollama (install, start), the models it has, and the ones it can download.
+    fn local_block(&mut self, ui: &mut Ui, r: [f32; 4], s: &mut Settings, c: &Ctx, p: &mut Pending) {
+        let lang = c.lang;
+        let t = ui.t().clone();
+        let v = c.data.get("local-ai");
+        let job = &v["job"];
+        let busy = job["running"].as_bool() == Some(true);
+        let mut y = r[1];
+        for item in local_items(v) {
+            let h = item.h();
+            let cy = y + h / 2.0;
+            match &item {
+                LocalItem::Status => {
+                    let (state, action) = match (v["installed"].as_bool(), v["running"].as_bool()) {
+                        (_, Some(true)) => ("local.running", None),
+                        (Some(true), _) => ("local.stopped", Some(("local.start", Act::LocalStart))),
+                        (Some(false), _) if text(job, "what") == "ollama" && text(job, "status") == "installer" => ("local.installer", None),
+                        (Some(false), _) => ("local.notInstalled", Some(("local.install", Act::LocalInstall))),
+                        _ => ("local.checking", None),
+                    };
+                    let on = v["running"].as_bool() == Some(true);
+                    let aw = action.as_ref().map_or(0.0, |(k, _)| ui.measure(tr(lang, k), 12.0, 600) + 16.0 + 12.0);
+                    ui.quad(Quad::new(ui.at(r, 0.0, 8.0), cy - 4.0, 8.0, 8.0, if on { crate::widgets::ui::GREEN } else { t.muted }).radius(4.0));
+                    // Sizes of Ollama 0.40.24 (2026-12-19): it is not small, say so before the click.
+                    let line = if state == "local.notInstalled" { format!("{} · {}", tr(lang, state), tr(lang, "local.installSize")) } else { tr(lang, state).to_string() };
+                    ui.label(&line, 12.5, 500, ui.at(r, 16.0, r[2] - 16.0 - aw), r[2] - 16.0 - aw, cy, Align::Start, t.text);
+                    if let Some((k, act)) = action {
+                        let w = aw - 12.0;
+                        if ui.pill_button(ui.at(r, r[2] - w, w), cy, tr(lang, k), 12.0, false).1 && !busy {
+                            p.acts.push(act);
+                            ui.wake_in(0.5);
+                        }
+                    }
+                }
+                LocalItem::Job => {
+                    let what = text(job, "what");
+                    let what = if what == "ollama" { "Ollama" } else { what };
+                    let (done, total) = (num(job, "done").unwrap_or(0.0), num(job, "total").unwrap_or(0.0));
+                    let line = match job["error"].as_str() {
+                        Some(e) => format!("{} · {e}", ui_fill(lang, "local.failed", &[("what", what)])),
+                        None if total > 0.0 => format!("{} · {} / {}", ui_fill(lang, "local.downloading", &[("what", what)]), size_text(lang, done), size_text(lang, total)),
+                        None => ui_fill(lang, "local.downloading", &[("what", what)]),
+                    };
+                    let bad = job["error"].is_string();
+                    ui.label(&line, 11.5, 400, ui.at(r, 0.0, r[2]), r[2], y + 10.0, Align::Start, if bad { crate::widgets::ui::RED } else { t.muted });
+                    if !bad {
+                        ui.progress([r[0], y + 24.0, r[2], 6.0], if total > 0.0 { (done / total) as f32 } else { 0.0 }, t.accent);
+                    }
+                }
+                LocalItem::Pc => {
+                    let pc = &v["pc"];
+                    // Rounded the way the box says it: 32 GB of RAM, a 12 GB card.
+                    let gib = |k: &str| num(pc, k).unwrap_or(0.0) / 1_073_741_824.0;
+                    let mut ram = format!("{} GB", ((gib("ram") / 2.0).ceil() * 2.0) as u32);
+                    if let Some(mts) = pc["ramMts"].as_u64().filter(|m| *m > 0) {
+                        ram = format!("{ram}, {mts} MT/s");
+                    }
+                    let gpu = match pc["gpu"].as_str() {
+                        Some(g) => format!("{g} ({} GB)", gib("vram").round() as u32),
+                        None => tr(lang, "local.noGpu").to_string(),
+                    };
+                    ui.label(&ui_fill(lang, "local.pc", &[("gpu", &gpu), ("ram", &ram)]), 12.0, 600, ui.at(r, 0.0, r[2]), r[2], y + 12.0, Align::Start, t.text);
+                    ui.label(tr(lang, "local.legend"), 11.5, 400, ui.at(r, 0.0, r[2]), r[2], y + 30.0, Align::Start, t.muted);
+                }
+                LocalItem::Head(k) => {
+                    ui.label(tr(lang, k), 11.5, 600, ui.at(r, 0.0, r[2]), r[2], y + 18.0, Align::Start, t.muted);
+                }
+                LocalItem::Model(name, size) => {
+                    // Remove asks for a second click: a model is gigabytes to download again.
+                    let armed = self.local_remove.as_deref() == Some(name.as_str());
+                    let label = tr(lang, if armed { "local.confirmRemove" } else { "local.remove" });
+                    if model_row(ui, r, cy, name, &size_text(lang, *size as f64), verdict(lang, v, name), Some(label)) {
+                        if armed {
+                            p.acts.push(Act::LocalDelete(name.clone()));
+                            self.local_remove = None;
+                        } else {
+                            self.local_remove = Some(name.clone());
+                        }
+                    }
+                }
+                LocalItem::Suggest(i) => {
+                    let (name, size, note, _) = lucent_core::providers::local_ai::SUGGESTED[*i];
+                    let sub = format!("{} · {}", size_text(lang, size), tr(lang, note));
+                    // Downloads need Ollama running, one at a time.
+                    let button = (!busy && v["running"].as_bool() == Some(true)).then(|| tr(lang, "local.download"));
+                    if model_row(ui, r, cy, name, &sub, verdict(lang, v, name), button) {
+                        p.acts.push(Act::LocalPull(name.to_string()));
+                    }
+                }
+                LocalItem::Custom => {
+                    let label = tr(lang, "local.download");
+                    let aw = ui.measure(label, 12.0, 600) + 16.0 + 10.0;
+                    let f = [ui.at(r, 0.0, r[2] - aw), y + 4.0, r[2] - aw, FIELD_H];
+                    let focused = self.focus == Some(Focus::LocalModel);
+                    ui.text_field(f, &self.local_model, tr(lang, "local.custom"), focused.then_some(&mut self.caret), 12.5);
+                    if focused {
+                        self.zone = Some(f);
+                    }
+                    if ui.clicked(f) {
+                        self.focus_on(Focus::LocalModel, String::new(), s, p);
+                    }
+                    let w = aw - 10.0;
+                    if !busy && ui.pill_button(ui.at(r, r[2] - w, w), y + 4.0 + FIELD_H / 2.0, label, 12.0, false).1 {
+                        self.pull_local(p);
+                    }
+                }
+            }
+            y += h;
+        }
+    }
+
+    /// Downloads the model typed in the field (checked again by `local_ai::pull`).
+    fn pull_local(&mut self, p: &mut Pending) {
+        let name = self.local_model.trim().to_string();
+        if lucent_core::providers::local_ai::valid_model(&name) {
+            p.acts.push(Act::LocalPull(name));
+            self.local_model.clear();
+            self.focus = None;
+        }
+    }
+
     fn update_block(&mut self, ui: &mut Ui, r: [f32; 4], c: &Ctx, p: &mut Pending) {
         let lang = c.lang;
         let t = ui.t().clone();
@@ -2740,7 +3591,14 @@ impl State {
         let t = ui.t().clone();
         match k {
             Custom::Modules => {
-                let f = [r[0], r[1], r[2], FIELD_H];
+                // « Turn all on » while some are off: a whole catalogue switched off by hand is a long way back.
+                let all_on = lucent_core::i18n::ui(lang, "modules.allOn");
+                let pill_w = if s.disabled_modules.is_empty() { 0.0 } else { ui.measure(all_on, 12.0, 600) + 16.0 + 10.0 };
+                if pill_w > 0.0 && ui.pill_button(ui.at(r, r[2] - pill_w + 10.0, pill_w - 10.0), r[1] + FIELD_H / 2.0, all_on, 12.0, false).1 {
+                    s.disabled_modules.clear();
+                    p.changed = true;
+                }
+                let f = [ui.at(r, 0.0, r[2] - pill_w), r[1], r[2] - pill_w, FIELD_H];
                 let focused = self.focus == Some(Focus::Modules);
                 ui.text_field(f, &self.modules, tr(lang, "modules.filter"), focused.then_some(&mut self.caret), 12.5);
                 if focused {
@@ -2756,7 +3614,8 @@ impl State {
                     let on = !s.disabled_modules.iter().any(|m| m == d.id);
                     let lw = col - 58.0;
                     ui.label(picker::name(lang, d), 12.5, 500, ui.at(cell, 0.0, lw), lw, y + 21.0, Align::Start, if on { t.text } else { t.muted });
-                    if ui.toggle_large(ui.at(cell, col - 46.0, 46.0), y + 21.0, on) {
+                    let mod_id = d.id.bytes().fold(0x9e37_79b9_7f4a_7c15u64, |h, b| h.wrapping_mul(0x1000_0000_01b3) ^ b as u64);
+                    if ui.toggle_large_id(mod_id, ui.at(cell, col - 46.0, 46.0), y + 21.0, on) {
                         if on {
                             s.disabled_modules.push(d.id.into());
                         } else {
@@ -2768,6 +3627,12 @@ impl State {
             }
             Custom::Update => self.update_block(ui, r, c, p),
             Custom::Launcher => self.launcher_block(ui, r, s, c, p),
+            Custom::TraySize => self.tray_size_block(ui, r, s, p),
+            Custom::BarColor => self.color_block(ui, r, s, lang, p),
+            Custom::WallScreens => if self.screens > 1 { self.wall_screens(ui, r, lang) },
+            Custom::Walls(g) => self.walls_block(ui, g, r, s, lang, p),
+            Custom::AiAccounts => self.ai_accounts_block(ui, r, c, p),
+            Custom::LocalAi => self.local_block(ui, r, s, c, p),
             Custom::Screens => {
                 if !s.bars_per_screen || self.screens < 2 {
                     return;
@@ -2795,6 +3660,57 @@ impl State {
             Custom::Recipes => {
                 let apply = tr(lang, "recipes.apply").to_string();
                 let aw = pill_w(ui, &apply, false);
+                let save = tr(lang, "recipes.saveCurrent");
+                let save_w = pill_w(ui, save, false);
+                let name_w = (r[2] - save_w - 8.0).max(0.0);
+                let field = [ui.at(r, 0.0, name_w), r[1], name_w, FIELD_H];
+                let focused = self.focus == Some(Focus::Preset);
+                ui.text_field(field, &self.preset_name, tr(lang, "recipes.nameField"), focused.then_some(&mut self.caret), 12.5);
+                if focused {
+                    self.zone = Some(field);
+                }
+                if ui.clicked(field) {
+                    self.focus_on(Focus::Preset, String::new(), s, p);
+                    self.preset_error = false;
+                }
+                let button = [ui.at(r, r[2] - save_w, save_w), r[1] + (FIELD_H - PILL_H) / 2.0, save_w, PILL_H];
+                if pills(ui, button, &[(save.into(), None, true)], false).is_some() {
+                    self.save_preset(s, p);
+                }
+                let mut top = r[1] + FIELD_H + 12.0;
+                if self.preset_error {
+                    ui.label(tr(lang, "common.error"), 12.0, 500, r[0], r[2], top + 6.0, Align::Start, t.text);
+                    top += 24.0;
+                }
+                for (name, bundle) in &self.presets {
+                    let deleting = self.remove_preset.as_ref() == Some(name);
+                    let remove = tr(lang, if deleting { "common.delete" } else { "common.remove" });
+                    let rw = pill_w(ui, remove, false);
+                    let tw = (r[2] - aw - rw - 20.0).max(0.0);
+                    ui.label(name, 13.0, 500, ui.at(r, 0.0, tw), tw, top + PILL_H / 2.0, Align::Start, t.text);
+                    let restore = [ui.at(r, r[2] - rw - aw - 6.0, aw), top, aw, PILL_H];
+                    if pills(ui, restore, &[(apply.clone(), None, false)], false).is_some() {
+                        self.confirm = None;
+                        self.remove_preset = None;
+                        if let Some(items) = crate::presets::apply(bundle, s) {
+                            self.preset_error = false;
+                            p.changed = true;
+                            p.cmds.push(Do::Layout(items));
+                        } else {
+                            self.preset_error = true;
+                        }
+                    }
+                    let b = [ui.at(r, r[2] - rw, rw), top, rw, PILL_H];
+                    if pills(ui, b, &[(remove.into(), None, deleting)], false).is_some() {
+                        if deleting {
+                            p.cmds.push(Do::Preset(name.clone(), None));
+                        } else {
+                            self.remove_preset = Some(name.clone());
+                        }
+                    }
+                    top += 38.0;
+                }
+                let r = [r[0], top, r[2], r[3] - (top - r[1])];
                 for (n, rc) in RECIPES.iter().enumerate() {
                     let y = r[1] + n as f32 * 62.0;
                     let box_ = [r[0], y, r[2], 56.0];
@@ -2902,6 +3818,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_chosen_tab_shows_on_light_themes_too() {
+        for (id, ink) in [("black", 1.0), ("beige", 1.0), ("liquid-glass", 1.0), ("frost", 0.0), ("old-rose", 0.0)] {
+            assert_eq!(veil(&theme::theme(id, "#0A84FF"), 0.1)[0], ink, "{id}");
+        }
+    }
+
+    #[test]
     fn legacy_mode_puts_the_look_back() {
         let mut s = Settings::default();
         s.font = "Georgia".into();
@@ -2939,6 +3862,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_minimax_account_row_shows_the_full_error_from_the_poller() {
+        let stored = vec!["minimax_api_key".to_string()];
+        let none: Vec<String> = Vec::new();
+        let mut data = Data::default();
+        // No stored key: « Not set up », whatever the poller last said.
+        let c = Ctx { lang: Lang::En, data: &data, secrets: &none };
+        assert_eq!(minimax_status(&c), "Not set up");
+        // A stored key whose quota read failed shows the same readable message as the widget tile, in full.
+        let msg = "MiniMax subscription key is invalid or expired (use an M Plan key)";
+        data.apply("provider:update", serde_json::json!({"id": "minimax", "status": "error", "error": msg}));
+        let c = Ctx { lang: Lang::En, data: &data, secrets: &stored };
+        assert_eq!(minimax_status(&c), format!("Error · {msg}"));
+        // A key stored but not polled yet: loading; a good read: connected.
+        let fresh = Data::default();
+        assert_eq!(minimax_status(&Ctx { lang: Lang::En, data: &fresh, secrets: &stored }), "Loading…");
+        data.apply("provider:update", serde_json::json!({"id": "minimax", "status": "ok", "data": {"tiers": []}}));
+        assert_eq!(minimax_status(&Ctx { lang: Lang::En, data: &data, secrets: &stored }), "Connected");
+        // The Accounts table carries that unlabelled status row inside the MiniMax section, after the region row.
+        let tb = table();
+        let sec = tb.secs.iter().position(|s| matches!(s.title, Label::Raw("MiniMax"))).unwrap();
+        let row = tb.rows.iter().find(|r| r.sec == sec && matches!(r.ctl, Ctl::Info(..))).expect("MiniMax status row");
+        assert!(matches!(row.label, Label::None), "the error needs the row's full width");
+        let Ctl::Info(f, None) = row.ctl else { panic!("plain status row") };
+        data.apply("provider:update", serde_json::json!({"id": "minimax", "status": "error", "error": msg}));
+        assert_eq!(f(&Ctx { lang: Lang::En, data: &data, secrets: &stored }), format!("Error · {msg}"));
+    }
+
     fn has(key: &str) -> bool {
         ui_dyn(Lang::En, key).is_some()
     }
@@ -2962,6 +3913,7 @@ mod tests {
                 assert!(has(h), "hint {h}");
             }
             match row.ctl {
+                Ctl::Cards { values, name, .. } => values.iter().for_each(|v| assert!(!name(Lang::En, v).is_empty() && name(Lang::En, v) != *v, "card {v} has no name")),
                 Ctl::Seg { values, name, dot, .. } => {
                     for v in values {
                         let n = name(Lang::En, v);
@@ -2977,7 +3929,7 @@ mod tests {
             }
         }
         // Raw text is the same in every language: names only (French settings showed up in all of them).
-        let names: Vec<&str> = AI_ACCOUNTS.iter().map(|a| a.0).chain(OTHER_ACCOUNTS.iter().map(|a| a.0)).chain([LAUNCHER, "Lucent Obsidian", "Wi-Fi", "Bluetooth"]).collect();
+        let names: Vec<&str> = AI_ACCOUNTS.iter().map(|a| a.0).chain(OTHER_ACCOUNTS.iter().map(|a| a.0)).chain(["Lucent Obsidian", "Wi-Fi", "Bluetooth"]).collect();
         for l in tb.secs.iter().map(|s| s.title).chain(tb.rows.iter().map(|r| r.label)) {
             if let Label::Raw(text) = l {
                 assert!(names.contains(&text), "« {text} » is not translated");
@@ -3032,13 +3984,41 @@ mod tests {
     }
 
     #[test]
-    fn sound_panel_has_only_theme_picker_and_master_volume() {
+    fn every_provider_setup_lands_on_its_settings_row() {
+        let rows = &table().rows;
+        for id in lucent_core::providers::api_poller::PROVIDERS {
+            let i = setup_row(id).unwrap_or_else(|| panic!("no settings row for provider {id}"));
+            assert!(row_tab(i).is_some(), "{id}: row {i} is not on a tab");
+        }
+        let github = setup_row("github").unwrap();
+        assert!(matches!(rows[github].ctl, Ctl::Secret("github_token")));
+        assert_eq!(rows[github].tab, Tab::Accounts);
+        let leetcode = setup_row("leetcode").unwrap();
+        assert!(matches!(rows[leetcode].label, Label::Key("settings.leetcodeUser")));
+        assert_eq!(rows[leetcode].tab, Tab::Integrations);
+        let weather = setup_row("weather").unwrap();
+        assert!(matches!(rows[weather].label, Label::Key("weather.searchCity")));
+        assert_eq!(rows[weather].tab, Tab::Widgets);
+        assert!(setup_row("nope").is_none());
+    }
+
+    #[test]
+    fn sound_panel_has_switch_theme_picker_and_master_volume() {
         let rows = search(Lang::Zh, "交互音效");
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
         let controls: Vec<_> = rows.into_iter().map(|i| table().rows[i].ctl).collect();
         assert_eq!(controls.iter().filter(|c| matches!(c, Ctl::Slider { .. })).count(), 1);
         assert_eq!(controls.iter().filter(|c| matches!(c, Ctl::SoundTheme)).count(), 1);
-        assert_eq!(sound_themes().count(), 29);
+        assert_eq!(sound_themes().count(), 30);
+        let mut s = Settings::default();
+        assert!(s.bar_sounds);
+        assert_eq!(s.dock_sounds.volume, 40);
+        for (id, _, _) in sound_themes().chain(sound_themes().take(1)) {
+            s.dock_sounds.apply_preset(id);
+            let saved = serde_json::to_string(&s).unwrap();
+            let restored: Settings = serde_json::from_str(&saved).unwrap();
+            assert_eq!(restored.dock_sounds.preset(), Some(id));
+        }
         assert_eq!(sound_themes().next().map(|(id, _, _)| id), Some("snd-sine"));
     }
 
@@ -3077,6 +4057,47 @@ mod tests {
     }
 
     #[test]
+    fn extra_height_changes_padding_without_rescaling_icons() {
+        let row = table().rows.iter().find(|row| matches!(row.label, Label::Key("settings.dockExtraHeight"))).unwrap();
+        let Ctl::Slider { get, set, min, max, step, .. } = row.ctl else { panic!("expected padding dial") };
+        assert_eq!((min, max, step), (0.0, MAX_BAR_EXTRA, 1.0));
+        let mut s = Settings { size: "40".into(), ..Settings::default() };
+        set(&mut s, 12.0);
+        assert_eq!((s.dock_content_height(), get(&s), s.dock_height()), (40.0, 12.0, 52.0));
+        set_dock_height_from_dial(&mut s, 53.0);
+        assert_eq!((get(&s), s.dock_height()), (12.0, 65.0));
+        set(&mut s, 0.0);
+        assert_eq!((get(&s), s.dock_height()), (0.0, 53.0));
+    }
+
+    #[test]
+    fn tray_icon_size_presets_and_slider_share_the_pixel_size() {
+        let dock_size = theme::size("medium");
+        let default_px = crate::widgets::tray::default_icon_px(&dock_size);
+        let mut s = Settings::default();
+
+        set_tray_icon_px(&mut s, &dock_size, crate::widgets::tray::TRAY_SMALL_PX);
+        assert_eq!(s.tray_icon_size, "small");
+        set_tray_icon_px(&mut s, &dock_size, default_px);
+        assert_eq!(s.tray_icon_size, "medium");
+        set_tray_icon_px(&mut s, &dock_size, crate::widgets::tray::TRAY_LARGE_PX);
+        assert_eq!(s.tray_icon_size, "large");
+
+        // Custom pixel value outside presets round-trips through Settings::parse.
+        set_tray_icon_px(&mut s, &dock_size, 20.0);
+        assert_eq!(s.tray_icon_size, "20");
+        let (back, _) = Settings::parse(&serde_json::to_string(&s).unwrap());
+        assert_eq!(back.tray_icon_size, "20");
+        assert_eq!(crate::widgets::tray::tray_icon_px(&dock_size, &back.tray_icon_size), 20.0);
+
+        // Out-of-range inputs clamp cleanly to [MIN_TRAY_ICON_SIZE, MAX_TRAY_ICON_SIZE].
+        set_tray_icon_px(&mut s, &dock_size, 4.0);
+        assert_eq!(s.tray_icon_size, "14");
+        set_tray_icon_px(&mut s, &dock_size, 99.0);
+        assert_eq!(s.tray_icon_size, "36");
+    }
+
+    #[test]
     fn recipes_use_known_widgets_and_sizes() {
         for r in &RECIPES {
             let items = r.items();
@@ -3109,6 +4130,18 @@ mod tests {
     }
 
     #[test]
+    fn window_gap_follows_work_area_reservation() {
+        let row = table().rows.iter().find(|r| matches!(r.label, Label::Key("settings.windowGap"))).unwrap();
+        let mut s = Settings { window_overlap: "reserve".into(), auto_hide_dock: false, taskbar_mode: "completely_hidden".into(), ..Settings::default() };
+        assert!((row.show)(&s));
+        s.taskbar_mode = "native".into();
+        assert!(!(row.show)(&s));
+        s.taskbar_mode = "auto_hide".into();
+        s.auto_hide_dock = true;
+        assert!(!(row.show)(&s));
+    }
+
+    #[test]
     fn slider_ends_survive_the_load_clamps() {
         // A radius slider down to 0 showed « 7 px » that the next load clamped back to 8.
         for row in &table().rows {
@@ -3136,71 +4169,4 @@ mod accent_spectrum {
             assert!((accent_hue(&s) - h).abs() <= 1.0, "{h} -> {} -> {}", s.accent, accent_hue(&s));
         }
     }
-}
-
-/// A slider drawn as a dial (the Tauri Settings' radius / refraction cards): a 270° arc open at the bottom, filled in
-/// the accent with a soft glow, a white knob, the value in its centre and − / + under it. Drag along the arc, wheel,
-/// arrows or the buttons. Returns the new value (snapped to `step`).
-#[allow(clippy::too_many_arguments)]
-fn dial(ui: &mut Ui, n: u64, r: [f32; 4], v: f64, min: f64, max: f64, step: f64, value: &str, accent: [f32; 4]) -> Option<f64> {
-    use std::f32::consts::PI;
-    let t = ui.t().clone();
-    let (cx, cy, rad, w) = (r[0] + r[2] / 2.0, r[1] + 66.0, 52.0, 9.0);
-    let (a0, sweep) = (0.75 * PI, 1.5 * PI);
-    let frac = ((v - min) / (max - min)).clamp(0.0, 1.0) as f32;
-    let id = ui.id(n);
-    let hit = [cx - rad - 16.0, cy - rad - 16.0, 2.0 * rad + 32.0, 2.0 * rad + 32.0];
-    if ui.enabled && ui.input.press.is_some_and(|(x, y, _)| inside(hit, (x, y))) {
-        ui.input.active = Some(id);
-    }
-    let mut f = None;
-    if ui.input.active == Some(id) {
-        let (x, y) = ui.input.cursor;
-        // Angle from the arc's start, clockwise on screen; the dead zone at the bottom snaps to the nearer end.
-        let mut a = (y - cy).atan2(x - cx) - a0;
-        a = a.rem_euclid(2.0 * PI);
-        f = Some(if a <= sweep { a / sweep } else if a < sweep + (2.0 * PI - sweep) / 2.0 { 1.0 } else { 0.0 });
-    }
-    let unit = (step / (max - min)) as f32;
-    let wheel = ui.wheel(hit);
-    if wheel != 0.0 && f.is_none() {
-        f = Some(frac + wheel.signum() * unit);
-    }
-    if ui.kb_stop(hit) && ui.input.kb_step != 0.0 && f.is_none() {
-        f = Some(frac + ui.input.kb_step * unit);
-    }
-    // − / + under the dial.
-    let by = r[1] + r[3] - 16.0;
-    for (k, label) in [(-1.0f32, "−"), (1.0, "+")] {
-        let b = [cx + k * 17.0 - 13.0, by - 13.0, 26.0, 26.0];
-        ui.quad(Quad::new(b[0], b[1], 26.0, 26.0, if ui.hovered(b) { t.card_hover } else { t.track }).radius(13.0));
-        ui.label_ltr(label, 15.0, 600, b[0], 26.0, by, Align::Center, t.text);
-        if ui.clicked(b) {
-            f = Some(frac + k * unit);
-        }
-    }
-    let shown = f.map_or(frac, |f| f.clamp(0.0, 1.0));
-    // The arc as overlapping round dots (no arc primitive): track, the glow under the fill, the fill, the knob.
-    let dot = |ui: &mut Ui, at: f32, d: f32, c: [f32; 4], soft: f32| {
-        let a = a0 + at * sweep;
-        let (x, y) = (cx + rad * a.cos(), cy + rad * a.sin());
-        let q = Quad::new(x - d / 2.0, y - d / 2.0, d, d, c).radius(d / 2.0);
-        ui.quad(if soft > 0.0 { q.soft(soft) } else { q });
-    };
-    let steps = 120;
-    for k in 0..=steps {
-        dot(ui, k as f32 / steps as f32, w, t.track, 0.0);
-    }
-    let lit = (shown * steps as f32).round() as i32;
-    for k in (0..=lit).step_by(4) {
-        dot(ui, k as f32 / steps as f32, w + 10.0, [accent[0], accent[1], accent[2], 0.10], 8.0);
-    }
-    for k in 0..=lit {
-        dot(ui, k as f32 / steps as f32, w, accent, 0.0);
-    }
-    dot(ui, shown, w + 7.0, [0.0, 0.0, 0.0, 0.3], 3.0);
-    dot(ui, shown, w + 5.0, [1.0; 4], 0.0);
-    ui.label_ltr(value, 24.0, 700, cx - rad, 2.0 * rad, cy, Align::Center, t.text);
-    let nv = f.map(|f| ((min + f.clamp(0.0, 1.0) as f64 * (max - min)) / step).round() * step)?.clamp(min, max);
-    ((nv - v).abs() > 1e-9).then_some(nv)
 }

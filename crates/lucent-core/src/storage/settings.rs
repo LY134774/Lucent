@@ -26,12 +26,13 @@ pub struct AiResetRule {
     pub chatgpt: bool,
     pub gemini: bool,
     pub glm: bool,
+    pub minimax: bool,
     pub antigravity: bool,
 }
 
 impl Default for AiResetRule {
     fn default() -> Self {
-        Self { enabled: true, sound: true, claude: true, chatgpt: true, gemini: true, antigravity: true, glm: true }
+        Self { enabled: true, sound: false, claude: true, chatgpt: true, gemini: true, antigravity: true, glm: true, minimax: true }
     }
 }
 
@@ -42,6 +43,7 @@ impl AiResetRule {
             "chatgpt" => self.chatgpt,
             "gemini" => self.gemini,
             "glm" => self.glm,
+            "minimax" => self.minimax,
             "antigravity" => self.antigravity,
             _ => false,
         }
@@ -100,6 +102,37 @@ pub struct Automations {
     pub ai_reset: AiResetRule,
     pub revenue_milestone: RevenueRule,
     pub renewal_reminder: RenewalRule,
+    /// A notification when the song changes.
+    pub track_toast: bool,
+}
+
+/// Dictation (`crate::dictation`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DictationSettings {
+    pub enabled: bool,
+    /// One of `dictation::HOTKEYS`.
+    pub hotkey: String,
+    /// "local" (a server on this PC) | "api" (the address below).
+    pub source: String,
+    pub local_url: String,
+    pub local_model: String,
+    pub api_url: String,
+    pub api_model: String,
+}
+
+impl Default for DictationSettings {
+    fn default() -> Self {
+        DictationSettings {
+            enabled: false,
+            hotkey: "ctrl-alt-d".into(),
+            source: "local".into(),
+            local_url: "http://127.0.0.1:11434/v1".into(),
+            local_model: "gemma4:e2b".into(),
+            api_url: String::new(),
+            api_model: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,6 +162,8 @@ pub struct ProviderConfig {
     pub revenue_goal: f64,
     pub deepseek_budget: f64,
     pub grok_budget: f64,
+    /// MiniMax API site: `cn` (api.minimaxi.com) or `global` (api.minimax.io).
+    pub minimax_region: String,
     /// Read Gemini CLI / Codex CLI credentials from the user's profile when no token is set.
     pub use_local_cli_credentials: bool,
     pub poll_minutes: u32,
@@ -153,6 +188,7 @@ impl Default for ProviderConfig {
             revenue_goal: 15000.0,
             deepseek_budget: 50.0,
             grok_budget: 50.0,
+            minimax_region: "cn".into(),
             use_local_cli_credentials: false,
             poll_minutes: 5,
         }
@@ -180,6 +216,8 @@ pub struct PrayerConfig {
     pub native_toasts: bool,
     /// Official JAKIM zone (« SGR01 »): with method 17, the timetable comes from JAKIM's e-Solat instead of Aladhan.
     pub jakim_zone: String,
+    /// Asr by the Hanafi school (a shadow twice the object's length), later than the others'. For a city's times only.
+    pub asr_hanafi: bool,
 }
 impl Default for PrayerConfig {
     fn default() -> Self {
@@ -196,6 +234,7 @@ impl Default for PrayerConfig {
             chime: true,
             native_toasts: true,
             jakim_zone: String::new(),
+            asr_hanafi: false,
         }
     }
 }
@@ -215,6 +254,56 @@ pub const MAX_CUSTOM_CSS: usize = 32 * 1024;
 
 /// Current settings document revision.
 pub const SCHEMA: u32 = 11;
+
+/// Switches the Start menu can show as quick tiles (the ids of its `Act::Flag` / `Act::Dnd` switches).
+pub const START_TILES: [&str; 7] = ["dnd", "clear", "ambiance", "bulge", "capture", "autohide", "eco"];
+const DEFAULT_START_TILES: [&str; 3] = ["dnd", "clear", "ambiance"];
+
+/// `START_TILES` plus "" for an empty slot, for the Settings pickers.
+pub const START_TILE_CHOICES: [&str; 8] = ["", "dnd", "clear", "ambiance", "bulge", "capture", "autohide", "eco"];
+
+pub const START_LAYOUT: [&str; 5] = ["wifi", "bluetooth", "tile0", "tile1", "tile2"];
+pub const START_FOOTER: [&str; 4] = ["discord", "winsettings", "lucent", "power"];
+
+/// Every id of `all` once: the saved order first, what it lacks after it.
+fn ordered_ids(saved: &[String], all: &[&'static str]) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::with_capacity(all.len());
+    for id in saved.iter().filter_map(|s| all.iter().find(|a| **a == s.as_str())).chain(all) {
+        if !out.contains(id) {
+            out.push(*id);
+        }
+    }
+    out
+}
+
+fn swap_ids(saved: &mut Vec<String>, all: &[&'static str], a: &str, b: &str) {
+    let mut ids = ordered_ids(saved, all);
+    if let (Some(i), Some(j)) = (ids.iter().position(|x| *x == a), ids.iter().position(|x| *x == b)) {
+        ids.swap(i, j);
+        *saved = ids.into_iter().map(String::from).collect();
+    }
+}
+
+/// A tile that opens something is stored as `kind<TAB>target<TAB>name`, `kind` being "app", "folder" or "url"
+/// (http and https only). None for anything else.
+pub fn custom_start_tile(id: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = id.splitn(3, '\t');
+    let (kind, target, name) = (parts.next()?, parts.next()?, parts.next()?);
+    let web = target.starts_with("https://") || target.starts_with("http://");
+    let fits = !target.is_empty() && !name.is_empty() && id.len() <= 2048;
+    (fits && match kind { "app" | "folder" => true, "url" => web, _ => false }).then_some((kind, target, name))
+}
+
+/// Exactly three slots; "" is an empty one. Unknown ids and repeats become empty.
+fn sanitize_start_tiles(tiles: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(3);
+    for slot in 0..3 {
+        let id = tiles.get(slot).map_or("", String::as_str);
+        let keep = (START_TILES.contains(&id) || custom_start_tile(id).is_some()) && !out.iter().any(|t| t == id);
+        out.push(if keep { id.into() } else { String::new() });
+    }
+    out
+}
 /// Start button width in tiles: 4 in Lucent, five times that here (edge drag or the slider).
 pub const MAX_START_WIDTH: f64 = 20.0;
 /// The bar height a drag of its end may reach (CSS px).
@@ -222,6 +311,10 @@ pub const MIN_BAR_HEIGHT: f64 = 30.0;
 pub const MAX_BAR_HEIGHT: f64 = 96.0;
 /// Room the top rim may add to the bar without growing its content (CSS px).
 pub const MAX_BAR_EXTRA: f64 = 48.0;
+/// Hidden Icons panel icon size range (logical px) for the continuous slider.
+pub const MIN_TRAY_ICON_SIZE: f64 = 14.0;
+pub const MAX_TRAY_ICON_SIZE: f64 = 36.0;
+
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DockAnchor {
@@ -236,15 +329,19 @@ pub struct Settings {
     pub size: String,
     pub position: String,
     pub dock_sounds: crate::dock_sounds::DockSounds,
+    pub desktop_double_click_icons: bool,
     pub dock_snap: bool,
     pub floating_dock_anchor: Option<DockAnchor>,
     pub app_attention_flash: bool,
-    pub desktop_double_click_icons: bool,
+    /// What the icon does then: « flash » or « bounce ».
+    pub app_attention_style: String,
     pub monitor: Option<String>,
     /// The screen was picked in Settings › Dock: the dock stays there instead of following the cursor to another
     /// screen's edge (auto-hide then reacts on that screen only). Off: it follows, as before.
     pub monitor_pinned: bool,
     pub taskbar_mode: String,
+    /// Playback buttons in app hover previews.
+    pub app_preview_controls: bool,
     pub hide_on_fullscreen: bool,
     /// A maximized app window in front hides the bar on its screen too, like a fullscreen one. Off by default.
     pub hide_on_maximized: bool,
@@ -254,7 +351,7 @@ pub struct Settings {
     /// Which GPU the docks render on: "auto" (the one scanning out each monitor) | "integrated" (force the iGPU) |
     /// "discrete" (force the discrete card). Anything else loads as "auto".
     pub gpu_preference: String,
-    /// A fullscreen app or a game hides only the bar of its own screen, for as long as it covers it.
+    /// « Mode jeu » hides only the bar of the game's own screen, not every bar.
     pub keep_other_screens: bool,
     /// Widgets on the bar cannot be dragged, resized, pulled off or removed.
     pub lock_widgets: bool,
@@ -272,12 +369,16 @@ pub struct Settings {
     /// « Verre liquide sur tous les écrans »: extra docks get their own live capture (one more desktop
     /// duplication and thread per extra screen, so more CPU / RAM). Off by default: they paint the theme surface.
     pub glass_all_monitors: bool,
+    /// Lucent keeps its real shape on a stretched resolution (4:3 on a 16:9 screen, `win32::stretch`).
+    pub stretch_fix: bool,
     /// macOS genie on dock minimize / restore; off = Windows' own window animation.
     pub macos_window_animation: bool,
     /// Motion used while `macos_window_animation` is on: "genie" | "pop" | "glide" | "windows" | "none" (old "warp" = genie).
     pub window_animation_style: String,
     /// Genie length preset: "fast" (190 ms) | "normal" (260 ms) | "smooth" (340 ms).
     pub window_animation_speed: String,
+    /// How long the AI chat's AIs think: one of `providers::chat::EFFORTS`, or "auto" (each AI's own default).
+    pub chat_effort: String,
     /// Dock glass tint swatch: "clear" | "azure" | "violet" | "mint" | "smoke" | "rose" | "amber" | "ocean".
     pub glass_tint: String,
     /// The first-launch Setup Wizard was finished (false only for a fresh install).
@@ -285,11 +386,23 @@ pub struct Settings {
     pub simulation: bool,
     pub do_not_disturb: bool,
     pub launch_at_login: bool,
+    /// Keep the Settings window above other apps after it loses focus.
+    pub settings_always_on_top: bool,
     /// « Mode économie (PC peu puissant) »: live glass at 15 fps, slower hardware sampling. A missing
     /// value (fresh install or an older settings document) starts on when the PC is low-end.
     pub eco_mode: bool,
     pub accent: String,
-    /// UI language: "fr" (default) | "en" | "es" | "de" | "pt" | "it" | "ru" | "tr" | "ar" | "ja" | "ko" | "zh" | "nl" | "fa" | "pl".
+    /// « Thème jour et nuit »: "off" | "windows" (Windows' light / dark mode) | "sun" (sunrise and sunset at the
+    /// weather location). It writes `day_theme` or `night_theme` into `theme`.
+    pub auto_theme: String,
+    /// The themes it switches between; a theme picked while one is shown becomes that one.
+    pub day_theme: String,
+    pub night_theme: String,
+    /// The accent follows Windows' accent colour.
+    pub accent_windows: bool,
+    /// Colour of the text and icons on the bar (`#RRGGBB`); empty: the theme's own, dark over a bright desktop.
+    pub bar_text: String,
+    /// UI language: "fr" (default) | "en" | "es" | "de" | "pt" | "it" | "ru" | "tr" | "ar" | "ja" | "ko" | "zh" | "nl" | "fa" | "pl" | "he".
     pub language: String,
     /// « Clair ↔ Givré »: 0.0 ultra-clear optical glass .. 1.0 deep matte frost (0.2 default).
     pub glass_frost_level: f64,
@@ -299,8 +412,22 @@ pub struct Settings {
     pub accent_controls: bool,
     /// « Onde sonore »: the playing app's level swells the glass bulge in the middle of the capsule (on by default).
     pub sound_wave: bool,
+    pub lyrics_bass_light: bool,
     /// « Encoche dynamique »: a black notch at the top centre of the main screen (a widget dropped there joins it).
     pub dynamic_notch: bool,
+    /// Live glass on the notch over a borderless game too (off: it costs frames, and NVIDIA's recorder stops).
+    pub notch_game_glass: bool,
+    /// The notch's lock: it stays closed and clicks go through it.
+    pub notch_locked: bool,
+    pub notch_auto_hide: bool,
+    pub notch_clock: bool,
+    /// Lucent Stage behind the desktop's icons while a song plays.
+    pub stage_wallpaper: bool,
+    /// Speech to text with a shortcut (off by default).
+    pub dictation: DictationSettings,
+    pub lights_out: bool,
+    pub icon_pack: String,
+    pub bar_follow: String,
     /// « Mode Legacy »: the original Lucent look (Segoe UI, clear liquid glass at its first settings, bulge, medium bar).
     pub legacy_mode: bool,
     /// The look Legacy mode replaced, JSON (font, theme, size, glass), put back when it is turned off.
@@ -308,6 +435,9 @@ pub struct Settings {
     /// Quick Toggles: the switches the tile shows, in order (`wifi`, `bluetooth`, `hotspot`, `focus`, `mic`, `saver`,
     /// `dark`).
     pub quick_toggles: Vec<String>,
+    /// « Paramètres du widget »: per widget instance, its own choices (instance -> key -> value). A missing key
+    /// means the widget follows the global setting.
+    pub widget_options: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     /// « Mode jeu »: a game in front (Steam, Epic, Riot, Xbox… folders), even in a window, hides the dock on its
     /// screen like a fullscreen app. On by default.
     pub game_mode: bool,
@@ -315,17 +445,29 @@ pub struct Settings {
     pub app_icons: std::collections::BTreeMap<String, String>,
     /// Volume change per wheel notch (%), on the media widget, the player and the app icons (fast spins: twice).
     pub volume_step: f64,
+    /// The volume of an app or of the music, after a wheel notch, on a drop of the bar's glass (else on a small badge).
+    pub volume_drop: bool,
+    /// The volume keys too: Lucent answers them, and Windows' own volume pop-up stays away.
+    pub volume_keys: bool,
     /// Height of the music bulge (1 = default, 0 = flat, 2 = twice as tall).
     pub music_bulge: f64,
     /// « Ambiance Musique »: soft glow tinted by the playing track's cover art.
     pub music_ambiance: bool,
+    /// « Ambiance Musique » on a solid theme paints the cover itself behind the bar; off: the theme, tinted with the
+    /// cover's colours.
+    pub ambiance_cover: bool,
     /// « Afficher les paroles »: the floating player shows the current line of the synced lyrics (LRCLIB). Off by
     /// default: it sends the playing track to lrclib.net.
     pub show_lyrics: bool,
+    /// Where the dock media tile shows its line. Floating players keep their own layout.
+    pub lyrics_placement: String,
+    pub lyrics_glass_bridge: bool,
     /// « Effet de bulle »: the capsule swells under the cursor (shader droplet + icon room).
     pub glass_bulge: bool,
     /// App icons grow and make room under the cursor (macOS magnification). Off: they stay put, the bubble remains.
     pub icon_magnify: bool,
+    /// They grow without pushing their neighbours aside.
+    pub icon_magnify_in_place: bool,
     /// An app whose windows are all minimized has its dock icon faded to `minimized_opacity`.
     pub dim_minimized: bool,
     /// 0.2..=1.0, clamped on load.
@@ -333,6 +475,17 @@ pub struct Settings {
     /// « Visible dans les captures »: liquid glass refracts a still snapshot of the desktop so the dock
     /// can drop WDA_EXCLUDEFROMCAPTURE and show up in screenshots / streams.
     pub capture_visible: bool,
+    /// The bar shows in screenshots while its glass stays live: capturable only from the screenshot key to the picture.
+    pub screenshot_dock: bool,
+    /// The three quick tiles under Wi-Fi and Bluetooth in the Start menu, in order (`START_TILES` ids).
+    pub start_tiles: Vec<String>,
+    /// The Start menu footer's Windows settings gear and Discord button, each hideable.
+    pub start_show_windows_settings: bool,
+    pub start_show_discord: bool,
+    /// Where the Start menu's two wide and three small tile places are filled from (`START_LAYOUT` ids), and the order of
+    /// its footer icons (`START_FOOTER` ids). Both are changed by dragging in Edit mode.
+    pub start_layout: Vec<String>,
+    pub start_footer: Vec<String>,
     /// Module Manager: widget modules switched off (their tiles leave the dock and the picker, layout kept).
     pub disabled_modules: Vec<String>,
     /// "all" = every app window on the dock; "monitor" = only windows on the dock's monitor.
@@ -343,6 +496,11 @@ pub struct Settings {
     pub apps_max: u32,
     /// Percent per wheel notch over a dock app icon (that app's mixer volume): 1, 2 or 5.
     pub app_volume_step: u32,
+    /// The wheel on the bar (an app icon, the media tile) changes that app's volume. The notch, the player and the
+    /// flyouts keep their own wheel. On by default.
+    pub bar_scroll_volume: bool,
+    /// Soft sounds when the bar is hovered, clicked, opened and scrolled. Off by default.
+    pub bar_sounds: bool,
     /// A lone Windows key press opens Lucent search instead of Start (off by default).
     pub win_key_search: bool,
     /// A lone Windows key press opens Lucent's Start menu instead of Windows' (on by default, Windows Start stays one more press away; wins over search).
@@ -355,6 +513,8 @@ pub struct Settings {
     pub admin_keys: bool,
     /// Hidden icons kept on the bar: exe names without `.exe`, lower case.
     pub tray_pinned: Vec<String>,
+    /// Hidden icons panel size: "small" (16 px) | "medium" (default) | "large" (28 px) | "<14..=36>".
+    pub tray_icon_size: String,
     /// Alt+Space opens Lucent search (off by default: it is Windows' window menu and PowerToys Run's shortcut).
     pub search_hotkey: bool,
     /// "float": windows go under the dock (full-height work area); "reserve": the dock's band is taken off the
@@ -362,23 +522,45 @@ pub struct Settings {
     pub window_overlap: String,
     /// Distance between the dock and its screen edge, logical px (0 .. 48).
     pub dock_offset: f64,
+    /// Extra space between the dock and maximized windows, in logical pixels.
+    pub window_gap: f64,
     /// « Style de la barre : Pleine largeur »: a top / bottom dock spans its whole screen edge, flush with it (no offset),
     /// square corners, like the Windows taskbar. Side docks ignore it.
     pub full_width: bool,
     /// « Adaptative »: a floating capsule over the desktop that stretches to the whole edge while a maximized or
     /// fullscreen window shares its screen (wins over `full_width`).
     pub adaptive_bar: bool,
+    /// Keep the adaptive bar stretched while any visible, uncloaked maximized window exists on the monitor.
+    pub adaptive_keep_stretched: bool,
+    /// Hide the in-bar media widget (width 0) while nothing is playing.
+    pub hide_idle_media: bool,
+    /// Windows key and Start button open the Search widget instead of the Start menu when Search is on the bar.
+    pub win_key_opens_search: bool,
+    /// Dynamically resize the Search widget left of the divider (40..260 px) so both sides stay balanced.
+    pub auto_balance_search: bool,
+    /// Keep the adaptive bar stretched when snapped split-screen windows fill the monitor.
+    pub adaptive_split_stretch: bool,
+    /// Only show sound wave and music ambiance on the monitor hosting the media app window.
+    pub per_monitor_media: bool,
     /// Auto-hide motion: "slide" | "fade" | "scale" (« Moderne »: sinks while it shrinks and fades).
     pub auto_hide_style: String,
     /// « Contour » (every theme): the bar border, its inner lip, the tile rings and the glass rim. Off = no line at all.
     pub bar_outline: bool,
     /// Clock format: "auto" (the language decides) | "12h" | "24h" (any language).
     pub time_format: String,
+    /// Show seconds on the dock clock tile (off by default to wake once a minute).
+    pub show_seconds: bool,
+    /// The AI usage tiles show each service's bare symbol instead of its coloured square (off by default).
+    pub ai_symbols: bool,
+    /// The AI usage bars take each service's own colour, warming to amber and red near the limit (off by default).
+    pub ai_colors: bool,
     /// The clock's date order: "auto" (the language's) | "dmy" (31/12/2026) | "mdy" (12/31/2026) | "ymd" (2026-12-31).
     pub date_format: String,
     /// The dock's Start button picture: a `storage::media` file name (GIF / PNG / JPG / WebP in `widget_media`),
     /// `None` = the default mark.
     pub start_button_image_path: Option<String>,
+    /// Use the Windows logo as the Start button's default mark.
+    pub start_button_windows_logo: bool,
     /// Start button width in square tiles (1 .. 4), set by dragging its edge.
     pub start_button_width: f64,
     /// Fully round ends: a circle one tile wide, an oval when wider. Off = the app-icon square.
@@ -419,12 +601,14 @@ impl Default for Settings {
             size: "medium".into(),
             position: "bottom".into(),
             dock_sounds: crate::dock_sounds::DockSounds::default(),
+            desktop_double_click_icons: false,
             dock_snap: true,
             floating_dock_anchor: None,
             app_attention_flash: false,
-            desktop_double_click_icons: false,
+            app_attention_style: "flash".into(),
             monitor: None,
             monitor_pinned: false,
+            app_preview_controls: true,
             taskbar_mode: "completely_hidden".into(),
             hide_on_fullscreen: true,
             hide_on_maximized: false,
@@ -438,58 +622,103 @@ impl Default for Settings {
             auto_hide_dock: true,
             dock_all_monitors: true,
             glass_all_monitors: false,
+            stretch_fix: true,
             macos_window_animation: true,
             window_animation_style: "genie".into(),
             window_animation_speed: "normal".into(),
+            chat_effort: "auto".into(),
             glass_tint: "clear".into(),
             has_completed_setup: false,
             simulation: false,
             do_not_disturb: false,
             // « Lancer au démarrage de Windows » is on for a fresh install.
             launch_at_login: true,
+            settings_always_on_top: false,
             eco_mode: crate::win32::os::low_end_pc(),
             accent: "#0A84FF".into(),
+            auto_theme: "off".into(),
+            day_theme: String::new(),
+            night_theme: String::new(),
+            accent_windows: false,
+            bar_text: String::new(),
             language: "fr".into(),
             glass_frost_level: DEFAULT_FROST_LEVEL,
             clear_mode: false,
             accent_controls: false,
             sound_wave: true,
+            lyrics_bass_light: false,
             dynamic_notch: false,
+            notch_game_glass: false,
+            notch_locked: false,
+            notch_auto_hide: false,
+            notch_clock: true,
+            stage_wallpaper: false,
+            dictation: DictationSettings::default(),
+            lights_out: false,
+            icon_pack: "original".into(),
+            bar_follow: "off".into(),
             legacy_mode: false,
             legacy_backup: String::new(),
             app_icons: std::collections::BTreeMap::new(),
             game_mode: true,
             quick_toggles: ["wifi", "bluetooth", "hotspot", "focus"].map(String::from).to_vec(),
+            widget_options: std::collections::BTreeMap::new(),
             volume_step: 2.0,
+            volume_drop: false,
+            volume_keys: false,
             music_bulge: 1.0,
             music_ambiance: false,
+            ambiance_cover: true,
             show_lyrics: false,
+            lyrics_placement: "dock".into(),
+            lyrics_glass_bridge: false,
             glass_bulge: true,
             icon_magnify: true,
+            icon_magnify_in_place: false,
             dim_minimized: true,
             minimized_opacity: DEFAULT_MINIMIZED_OPACITY,
             capture_visible: false,
+            screenshot_dock: false,
+            start_tiles: DEFAULT_START_TILES.map(String::from).to_vec(),
+            start_show_windows_settings: true,
+            start_show_discord: true,
+            start_layout: START_LAYOUT.map(String::from).to_vec(),
+            start_footer: START_FOOTER.map(String::from).to_vec(),
             disabled_modules: Vec::new(),
             apps_scope: "all".into(),
             app_order: Vec::new(),
             apps_max: 0,
             app_volume_step: 5,
+            bar_scroll_volume: true,
+            bar_sounds: true,
             win_key_search: false,
             alt_tab: false,
             alt_tab_hover: true,
             admin_keys: false,
             tray_pinned: Vec::new(),
+            tray_icon_size: "medium".into(),
             win_key_menu: true, // on by default (also for WinGlass users, whose settings never had the key)
             search_hotkey: false,
             window_overlap: "float".into(),
             dock_offset: DEFAULT_DOCK_OFFSET,
+            window_gap: 0.0,
             full_width: false,
             adaptive_bar: false,
+            adaptive_keep_stretched: false,
+            hide_idle_media: false,
+            win_key_opens_search: false,
+            auto_balance_search: false,
+            adaptive_split_stretch: false,
+            per_monitor_media: false,
             auto_hide_style: "slide".into(),
             bar_outline: true,
             time_format: "auto".into(),
+            show_seconds: false,
+            ai_symbols: false,
+            ai_colors: false,
             date_format: "auto".into(),
             start_button_image_path: None,
+            start_button_windows_logo: false,
             start_button_width: 1.0,
             start_button_round: false,
             start_slot: 0,
@@ -515,7 +744,8 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(db: &Db) -> Settings {
-        let Some(json) = db.kv_get("settings") else { return Settings::default() };
+        // A fresh profile speaks Windows' display language (English when Lucent has no dictionary for it).
+        let Some(json) = db.kv_get("settings") else { return Settings { language: crate::i18n::Lang::system().unwrap_or(crate::i18n::Lang::En).code().into(), ..Settings::default() } };
         let (settings, migrated) = Settings::parse(&json);
         if migrated {
             let _ = settings.save(db);
@@ -613,7 +843,11 @@ impl Settings {
         settings.minimized_opacity = if settings.minimized_opacity.is_finite() { settings.minimized_opacity.clamp(0.2, 1.0) } else { DEFAULT_MINIMIZED_OPACITY };
         settings.cap_custom_css();
         settings.floating_dock_anchor = settings.floating_dock_anchor.filter(|p| p.x.is_finite() && p.y.is_finite()).map(|p| DockAnchor { x: p.x.clamp(0.0, 1.0), y: p.y.clamp(0.0, 1.0) });
+        settings.window_gap = if settings.window_gap.is_finite() { settings.window_gap.clamp(0.0, MAX_DOCK_OFFSET) } else { 0.0 };
         settings.dock_offset = if settings.dock_offset.is_finite() { settings.dock_offset.clamp(0.0, MAX_DRAG_OFFSET) } else { DEFAULT_DOCK_OFFSET };
+        if !matches!(settings.app_volume_step, 1 | 2 | 5) {
+            settings.app_volume_step = 5;
+        }
         if !matches!(settings.time_format.as_str(), "12h" | "24h") {
             settings.time_format = "auto".into();
         }
@@ -623,8 +857,39 @@ impl Settings {
         if !matches!(settings.gpu_preference.as_str(), "integrated" | "discrete") {
             settings.gpu_preference = "auto".into();
         }
+        if !matches!(settings.chat_effort.as_str(), "low" | "medium" | "high" | "max") {
+            settings.chat_effort = "auto".into();
+        }
+        if settings.providers.minimax_region.eq_ignore_ascii_case("global") {
+            settings.providers.minimax_region = "global".into();
+        } else {
+            settings.providers.minimax_region = "cn".into();
+        }
+        let valid_tray = matches!(settings.tray_icon_size.as_str(), "small" | "medium" | "large")
+            || settings
+                .tray_icon_size
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .is_some_and(|v| {
+                    let n = v.round().clamp(MIN_TRAY_ICON_SIZE, MAX_TRAY_ICON_SIZE) as u32;
+                    settings.tray_icon_size = n.to_string();
+                    true
+                });
+        if !valid_tray {
+            settings.tray_icon_size = "medium".into();
+        }
+        if settings.app_attention_style != "bounce" {
+            settings.app_attention_style = "flash".into();
+        }
         if !matches!(settings.auto_hide_style.as_str(), "fade" | "scale") {
             settings.auto_hide_style = "slide".into();
+        }
+        if !matches!(settings.auto_theme.as_str(), "windows" | "sun") {
+            settings.auto_theme = "off".into();
+        }
+        if settings.lyrics_placement != "outside" {
+            settings.lyrics_placement = "dock".into();
         }
         if !matches!(settings.position.as_str(), "top" | "left" | "right") {
             settings.position = "bottom".into();
@@ -645,13 +910,65 @@ impl Settings {
         if settings.theme == "white" {
             settings.theme = "frost".into();
         }
+        settings.start_tiles = sanitize_start_tiles(&settings.start_tiles);
         settings.schema = SCHEMA;
         (settings, migrated)
+    }
+
+    /// The quick tile in `slot` (0..3).
+    pub fn start_tile(&self, slot: usize) -> String {
+        sanitize_start_tiles(&self.start_tiles)[slot.min(2)].clone()
+    }
+
+    /// Puts `id` in `slot` ("" empties it). A tile already shown elsewhere trades places.
+    pub fn set_start_tile(&mut self, slot: usize, id: &str) {
+        let mut tiles = sanitize_start_tiles(&self.start_tiles);
+        if slot >= 3 || !(START_TILE_CHOICES.contains(&id) || custom_start_tile(id).is_some()) {
+            return;
+        }
+        match tiles.iter().position(|t| t == id) {
+            Some(from) if !id.is_empty() => tiles.swap(from, slot),
+            _ => tiles[slot] = id.into(),
+        }
+        self.start_tiles = tiles;
+    }
+
+    pub fn start_layout_ids(&self) -> Vec<&'static str> {
+        ordered_ids(&self.start_layout, &START_LAYOUT)
+    }
+
+    pub fn start_footer_ids(&self) -> Vec<&'static str> {
+        ordered_ids(&self.start_footer, &START_FOOTER)
+    }
+
+    pub fn swap_start(&mut self, footer: bool, a: &str, b: &str) {
+        if footer {
+            swap_ids(&mut self.start_footer, &START_FOOTER, a, b);
+        } else {
+            swap_ids(&mut self.start_layout, &START_LAYOUT, a, b);
+        }
+    }
+
+    /// Edit mode's « Reset layout »: the Start menu's tiles, their places and the footer icons as they came.
+    pub fn reset_start_layout(&mut self) {
+        let d = Settings::default();
+        self.start_tiles = d.start_tiles;
+        self.start_layout = d.start_layout;
+        self.start_footer = d.start_footer;
+        self.start_show_windows_settings = d.start_show_windows_settings;
+        self.start_show_discord = d.start_show_discord;
     }
 
     pub fn save(&self, db: &Db) -> Result<(), String> {
         let json = serde_json::to_string(self).map_err(|e| e.to_string())?;
         db.kv_set("settings", &json).map_err(|e| e.to_string())
+    }
+
+    /// Select a built-in Start icon in place of any custom picture. Returns true if the selection changed.
+    pub fn use_builtin_start_icon(&mut self, windows: bool) -> bool {
+        let had_picture = self.start_button_image_path.take().is_some();
+        let previous_windows = std::mem::replace(&mut self.start_button_windows_logo, windows);
+        had_picture || previous_windows != windows
     }
 
     /// The liquid-glass backdrop is captured only while the bar itself is drawn: Mode Clear removes it.
@@ -664,6 +981,11 @@ impl Settings {
         self.window_overlap == "reserve" && !self.auto_hide_dock
     }
 
+    /// Thickness of the reserved band in logical pixels. Only the outer offset moves the dock.
+    pub fn reserved_thickness(&self) -> f64 {
+        self.dock_height() + self.edge_offset() + self.window_gap
+    }
+
     /// A full-width bar: the setting on a top / bottom dock (side docks stay columns).
     pub fn full_bar(&self) -> bool {
         self.full_width && !self.adaptive_bar && !self.side()
@@ -672,6 +994,16 @@ impl Settings {
     /// A left / right dock.
     pub fn side(&self) -> bool {
         matches!(self.position.as_str(), "left" | "right")
+    }
+
+    /// The volume shows on a glass drop: not on a side bar, nor without a bar background to come out of.
+    pub fn glass_volume(&self) -> bool {
+        self.volume_drop && !self.side() && !self.clear_mode && self.theme != "transparent"
+    }
+
+    /// Lucent answers the volume keys: only with a bar that stays on screen to show them.
+    pub fn takes_volume_keys(&self) -> bool {
+        self.volume_keys && self.glass_volume() && !self.auto_hide_dock && !self.desktop_only
     }
 
     /// The dock's distance from its screen edge, logical px: a full-width bar sits flush with it.
@@ -743,7 +1075,50 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_FROST_LEVEL, DEFAULT_MINIMIZED_OPACITY, MAX_CUSTOM_CSS, Settings};
+    use super::{DEFAULT_FROST_LEVEL, DEFAULT_MINIMIZED_OPACITY, MAX_CUSTOM_CSS, MAX_DOCK_OFFSET, Settings};
+
+    #[test]
+    fn old_profiles_do_not_activate_music_wallpaper_dictation_or_lights() {
+        let s: Settings = serde_json::from_str(r#"{"notchClock":false,"chatEffort":"high","keepOtherScreens":true}"#).unwrap();
+        assert!(!s.stage_wallpaper && !s.dictation.enabled && !s.lights_out);
+        assert_eq!((&*s.dictation.hotkey, &*s.dictation.source, &*s.bar_follow), ("ctrl-alt-d", "local", "off"));
+        assert!(s.keep_other_screens && !s.notch_clock && s.chat_effort == "high");
+        let saved: Settings = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert_eq!(s.dictation, saved.dictation);
+        assert!(!saved.stage_wallpaper && !saved.lights_out);
+    }
+
+    #[test]
+    fn minimax_service_defaults_to_china_and_reset_notifications_on() {
+        let d = Settings::default();
+        assert_eq!(d.providers.minimax_region, "cn");
+        assert!(d.automations.ai_reset.minimax && d.automations.ai_reset.allows("minimax"));
+        let old: Settings = serde_json::from_str(r#"{"providers":{"pollMinutes":7}}"#).unwrap();
+        assert_eq!(old.providers.minimax_region, "cn");
+        assert!(old.automations.ai_reset.allows("minimax"));
+        let mut custom = Settings::default();
+        custom.providers.minimax_region = "global".into();
+        custom.automations.ai_reset.minimax = false;
+        let round: Settings = serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
+        assert_eq!(round.providers.minimax_region, "global");
+        assert!(!round.automations.ai_reset.allows("minimax"));
+    }
+
+    #[test]
+    fn built_in_start_buttons_replace_the_picture_and_reset_the_logo() {
+        let mut settings = Settings {
+            start_button_image_path: Some("frame-17.gif".into()),
+            ..Settings::default()
+        };
+        assert!(settings.use_builtin_start_icon(true));
+        assert!(settings.start_button_windows_logo);
+        assert!(settings.start_button_image_path.is_none());
+        assert!(!settings.use_builtin_start_icon(true));
+
+        assert!(settings.use_builtin_start_icon(false));
+        assert!(!settings.start_button_windows_logo);
+        assert!(!settings.use_builtin_start_icon(false));
+    }
 
     #[test]
     fn the_start_button_picture_is_only_ever_one_of_our_media_files() {
@@ -771,6 +1146,25 @@ mod tests {
     }
 
     #[test]
+    fn window_gap_extends_only_the_reserved_band() {
+        let (mut s, _) = Settings::parse(r#"{"schema":9,"dockOffset":7,"size":"64"}"#);
+        assert_eq!(s.window_gap, 0.0);
+        for edge in ["bottom", "top", "left", "right"] {
+            s.position = edge.into();
+            s.window_gap = 11.0;
+            assert_eq!(s.edge_offset(), 7.0);
+            assert_eq!(s.reserved_thickness(), 82.0);
+        }
+        s.position = "bottom".into();
+        s.full_width = true;
+        assert_eq!(s.reserved_thickness(), 75.0);
+        s.adaptive_bar = true;
+        assert_eq!(s.reserved_thickness(), 75.0);
+        assert_eq!(Settings::parse(r#"{"windowGap":-2}"#).0.window_gap, 0.0);
+        assert_eq!(Settings::parse(r#"{"windowGap":90}"#).0.window_gap, MAX_DOCK_OFFSET);
+    }
+
+    #[test]
     fn dock_offset_and_overlap_are_clamped_and_reserve_needs_a_dock_that_stays() {
         let d = Settings::default();
         assert_eq!((d.dock_offset, d.window_overlap.as_str(), d.search_hotkey), (10.0, "float", false));
@@ -790,6 +1184,16 @@ mod tests {
         assert_eq!(s.time_format, "24h");
         let (s, _) = Settings::parse(r#"{"schema":8,"timeFormat":"25h"}"#);
         assert_eq!((s.time_format.as_str(), d.time_format.as_str()), ("auto", "auto"));
+        assert!(!d.show_seconds);
+        assert!(Settings::parse(r#"{"showSeconds":true}"#).0.show_seconds);
+        assert!(!d.ai_symbols && !Settings::parse("{}").0.ai_symbols);
+        assert!(Settings::parse(r#"{"aiSymbols":true}"#).0.ai_symbols);
+        assert!(!d.ai_colors && !Settings::parse("{}").0.ai_colors);
+        assert!(Settings::parse(r#"{"aiColors":true}"#).0.ai_colors);
+        assert_eq!(Settings::parse(r#"{"appVolumeStep":1}"#).0.app_volume_step, 1);
+        assert_eq!(Settings::parse(r#"{"appVolumeStep":2}"#).0.app_volume_step, 2);
+        assert_eq!(Settings::parse(r#"{"appVolumeStep":0}"#).0.app_volume_step, 5);
+        assert_eq!(Settings::parse(r#"{"appVolumeStep":99}"#).0.app_volume_step, 5);
     }
 
     #[test]
@@ -870,6 +1274,31 @@ mod tests {
             s.size = size.into();
             assert_eq!(s.dock_height(), height);
         }
+    }
+
+    #[test]
+    fn older_profiles_keep_their_screen_and_notch_preferences() {
+        let (mut s, _) = Settings::parse(r#"{"dynamicNotch":true,"notchLocked":true}"#);
+        assert!(s.dynamic_notch && s.notch_locked && s.notch_clock);
+        assert_eq!((s.icon_pack.as_str(), s.bar_follow.as_str()), ("original", "off"));
+        s.icon_pack = "glyph".into();
+        s.bar_follow = "wallpaper".into();
+        assert!(!s.keep_other_screens && !s.notch_auto_hide);
+        s.keep_other_screens = true;
+        s.notch_auto_hide = true;
+        s.notch_clock = false;
+        let (saved, _) = Settings::parse(&serde_json::to_string(&s).unwrap());
+        assert!(saved.keep_other_screens && saved.notch_auto_hide && !saved.notch_clock);
+        assert_eq!((saved.icon_pack.as_str(), saved.bar_follow.as_str()), ("glyph", "wallpaper"));
+    }
+
+    #[test]
+    fn settings_window_pinning_is_opt_in_and_persists() {
+        let (mut settings, _) = Settings::parse("{}");
+        assert!(!settings.settings_always_on_top);
+        settings.settings_always_on_top = true;
+        let (saved, _) = Settings::parse(&serde_json::to_string(&settings).unwrap());
+        assert!(saved.settings_always_on_top);
     }
 
     #[test]
@@ -997,5 +1426,80 @@ mod tests {
         assert_eq!(Settings::parse(r#"{"schema":11,"gpuPreference":"integrated"}"#).0.gpu_preference, "integrated");
         assert_eq!(Settings::parse(r#"{"schema":11,"gpuPreference":"discrete"}"#).0.gpu_preference, "discrete");
         assert_eq!(Settings::parse(r#"{"schema":11,"gpuPreference":"bogus"}"#).0.gpu_preference, "auto");
+    }
+
+    #[test]
+    fn tray_icon_size_validates_against_small_medium_large() {
+        assert_eq!(Settings::default().tray_icon_size, "medium");
+        assert_eq!(Settings::parse(r#"{"schema":11,"trayIconSize":"small"}"#).0.tray_icon_size, "small");
+        assert_eq!(Settings::parse(r#"{"schema":11,"trayIconSize":"medium"}"#).0.tray_icon_size, "medium");
+        assert_eq!(Settings::parse(r#"{"schema":11,"trayIconSize":"large"}"#).0.tray_icon_size, "large");
+        assert_eq!(Settings::parse(r#"{"schema":11,"trayIconSize":"20"}"#).0.tray_icon_size, "20");
+        assert_eq!(Settings::parse(r#"{"schema":11,"trayIconSize":"24.6"}"#).0.tray_icon_size, "25");
+        assert_eq!(Settings::parse(r#"{"schema":11,"trayIconSize":"99"}"#).0.tray_icon_size, "36");
+        assert_eq!(Settings::parse(r#"{"schema":11,"trayIconSize":"4"}"#).0.tray_icon_size, "14");
+        assert_eq!(Settings::parse(r#"{"schema":11,"trayIconSize":"NaN"}"#).0.tray_icon_size, "medium");
+        assert_eq!(Settings::parse(r#"{"schema":11,"trayIconSize":"huge"}"#).0.tray_icon_size, "medium");
+    }
+
+    #[test]
+    fn legacy_r2_settings_deserialize_wave3a_defaults_and_sanitize_bad_values() {
+        // Legacy R2 JSON without aiColors, chatEffort, minimaxRegion, or aiReset.minimax.
+        let r2 = r#"{"schema":11,"barSounds":true,"dockSounds":{"volume":70},"automations":{"aiLimitWarning":{"enabled":true,"thresholdPercent":85,"criticalPercent":95},"aiReset":{"enabled":true,"claude":true,"chatgpt":true,"gemini":true,"glm":true,"antigravity":true}}}"#;
+        let (s, changed) = Settings::parse(r2);
+        assert!(!changed);
+        assert!(!s.ai_colors);
+        assert_eq!(s.chat_effort, "auto");
+        assert_eq!(s.providers.minimax_region, "cn");
+        assert!(s.automations.ai_reset.allows("minimax"));
+        assert_eq!(s.automations.ai_limit_warning.threshold_percent, 85.0);
+        assert_eq!(s.automations.ai_limit_warning.critical_percent, 95.0);
+        assert!(s.bar_sounds && s.dock_sounds.volume == 70);
+
+        // Unknown effort or region values fall back safely.
+        let bad = r#"{"schema":11,"chatEffort":"turbo","providers":{"minimaxRegion":"mars"}}"#;
+        let (b, _) = Settings::parse(bad);
+        assert_eq!(b.chat_effort, "auto");
+        assert_eq!(b.providers.minimax_region, "cn");
+        let good = r#"{"schema":11,"chatEffort":"max","providers":{"minimaxRegion":"GLOBAL"}}"#;
+        let (g, _) = Settings::parse(good);
+        assert_eq!(g.chat_effort, "max");
+        assert_eq!(g.providers.minimax_region, "global");
+    }
+}
+
+#[cfg(test)]
+mod start_tile_tests {
+    use super::Settings;
+
+    #[test]
+    fn start_tiles_stay_three_distinct_known_ids() {
+        assert_eq!(Settings::parse(r#"{"schema":11}"#).0.start_tiles, ["dnd", "clear", "ambiance"]);
+        assert_eq!(Settings::parse(r#"{"schema":11,"startTiles":["capture","capture","wifi"]}"#).0.start_tiles, ["capture", "", ""]);
+        let mut s = Settings::default();
+        s.set_start_tile(0, "eco");
+        assert_eq!(s.start_tiles, ["eco", "clear", "ambiance"]);
+        s.set_start_tile(2, "eco");
+        assert_eq!(s.start_tiles, ["ambiance", "clear", "eco"]);
+        s.set_start_tile(1, "nope");
+        assert_eq!(s.start_tiles, ["ambiance", "clear", "eco"]);
+        s.set_start_tile(1, "");
+        assert_eq!(s.start_tiles, ["ambiance", "", "eco"]);
+        let kept = Settings::parse(r#"{"schema":11,"startTiles":["","eco",""]}"#).0;
+        assert_eq!(kept.start_tiles, ["", "eco", ""]);
+        s.swap_start(false, "wifi", "tile1");
+        assert_eq!(s.start_layout_ids(), ["tile1", "bluetooth", "tile0", "wifi", "tile2"]);
+        s.swap_start(true, "discord", "power");
+        assert_eq!(s.start_footer_ids(), ["power", "winsettings", "lucent", "discord"]);
+        let odd = Settings::parse(r#"{"schema":11,"startFooter":["power","power","nope"]}"#).0;
+        assert_eq!(odd.start_footer_ids(), ["power", "discord", "winsettings", "lucent"]);
+        let site = "url\thttps://example.com\texample.com";
+        s.set_start_tile(1, site);
+        assert_eq!(s.start_tile(1), site);
+        s.set_start_tile(0, "url\tfile:///c:/x\tbad");
+        assert_eq!(s.start_tile(0), "ambiance");
+        s.reset_start_layout();
+        assert_eq!(s.start_tiles, ["dnd", "clear", "ambiance"]);
+        assert_eq!(s.start_layout_ids(), ["wifi", "bluetooth", "tile0", "tile1", "tile2"]);
     }
 }

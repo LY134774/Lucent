@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use lucent_core::diagnostics;
 use lucent_core::graphics;
 use lucent_core::host::HostRef;
-use lucent_core::i18n::{Lang, Text, tr, ui};
+use lucent_core::i18n::{Lang, Text, bi, tr, ui};
 use lucent_core::storage::settings::Settings;
 use lucent_core::win32::os;
 use parking_lot::Mutex;
@@ -52,7 +52,8 @@ pub fn screens_line(monitors: &[Value]) -> String {
             let r = &m["rect"];
             let scale = m["scale"].as_f64().map(|s| format!(" · {} %", (s * 100.0).round())).unwrap_or_default();
             let hz = m["refreshHz"].as_u64().map(|h| format!(" · {h} Hz")).unwrap_or_default();
-            format!("{}×{}{scale}{hz}{}", r[2], r[3], if m["primary"] == true { " ★" } else { "" })
+            let stretched = m["squeeze"].as_f64().filter(|s| *s != 1.0).map(|s| format!(" · stretched ×{:.2}", 1.0 / s)).unwrap_or_default();
+            format!("{}×{}{scale}{stretched}{hz}{}", r[2], r[3], if m["primary"] == true { " ★" } else { "" })
         })
         .collect::<Vec<_>>()
         .join("   ")
@@ -75,8 +76,13 @@ pub fn summary(s: &Settings, lang: Lang) -> Vec<(String, String)> {
         ("Windows".to_string(), windows_line()),
         ("GPU".to_string(), if gpus.is_empty() { "—".into() } else { format!("{gpus} · DX12") }),
         (tr(lang, Text::DiagScreens).to_string(), screens_line(&diagnostics::monitors())),
-        (tr(lang, Text::DiagRender).to_string(), format!("{} · {}", s.theme, if s.capture_visible { "snapshot" } else { "live" })),
-        (tr(lang, Text::DiagMemory).to_string(), format!("{ws} MB working set · {private} MB private")),
+        (tr(lang, Text::DiagRender).to_string(), format!("{} · {}", s.theme, if s.capture_visible { bi(lang, "instantané", "snapshot") } else { bi(lang, "en direct", "live") })),
+        (
+            tr(lang, Text::DiagMemory).to_string(),
+            bi(lang, "{ws} Mo utilisés · {private} Mo privés", "{ws} MB working set · {private} MB private")
+                .replace("{ws}", &ws.to_string())
+                .replace("{private}", &private.to_string()),
+        ),
         (tr(lang, Text::DiagErrors).to_string(), format!("{}{last}", errors.len())),
     ];
     // Masked like the export: a path in an error line never shows the user's folder.
@@ -116,7 +122,7 @@ pub fn snapshot(host: &HostRef, trigger: &str) -> Value {
         },
         "system": {
             "windows": windows_line(),
-            "webview2": "none (native wgpu)",
+            "webview2": "full-screen player only (the docks are native wgpu)",
             "logicalProcessors": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0),
             "memoryGiB": { "used": (used * 10.0).round() / 10.0, "total": (total * 10.0).round() / 10.0, "loadPercent": load },
             "gpus": GPUS.lock().clone(),

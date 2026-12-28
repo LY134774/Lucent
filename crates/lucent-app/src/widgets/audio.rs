@@ -27,7 +27,7 @@ pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
 
 /// A local value that wins over the reported one until they agree or `hold` seconds passed.
 #[derive(Clone, Copy)]
-pub(super) struct Pending {
+pub(crate) struct Pending {
     pub value: f64,
     pub at: Instant,
 }
@@ -53,7 +53,7 @@ pub(crate) fn wheel_step(lines: f32, last: &mut Option<Instant>, step: f64) -> i
     if lines > 0.0 { m } else { -m }
 }
 
-fn speaker(volume: f64, muted: bool) -> char {
+pub(crate) fn speaker(volume: f64, muted: bool) -> char {
     if muted || volume <= 0.0 {
         glyph::MUTE
     } else if volume < 34.0 {
@@ -101,6 +101,12 @@ impl DockWidget for Volume {
         let gc = if muted || !available || shown <= 0.0 { RED } else { cx.theme.text };
         let cy = r[1] + r[3] / 2.0;
         let label = if !available { "–".to_string() } else if muted { "0%".to_string() } else { format!("{}%", shown.round()) };
+        // A side bar's tile is too narrow for glyph and number in a row: one above the other.
+        if span == Span::One && cx.settings.side() {
+            ui.glyph(g, 15.0, r[0] + r[2] / 2.0, cy - crate::widgets::ls(6.0), gc);
+            ui.label_ltr(&label, cx.size.small, 600, r[0] + 2.0, r[2] - 4.0, cy + crate::widgets::ls(8.0), Align::Center, cx.theme.text);
+            return;
+        }
         if span == Span::One {
             ui.glyph(g, 17.0, ui.at(r, 7.0, 17.0) + 8.5, cy, gc);
             let w = r[2] - 32.0 - 7.0;
@@ -164,21 +170,37 @@ impl DockWidget for Volume {
             ui.label(cx.t("volume.noApps"), small, 400, r[0] + 4.0, r[2] - 8.0, y + 10.0, Align::Start, muted_c);
             y += 22.0;
         }
-        let list_top = y;
-        let row_h = 44.0;
-        let max_h = (r[3] - (y - r[1])).clamp(row_h, 420.0 - (y - r[1]).min(300.0));
-        let view = (apps.len() as f32 * row_h).min(max_h);
-        let mut sends = Vec::new();
-        ui.scroll(2, [r[0], list_top, r[2], view], apps.len() as f32 * row_h, |ui, off| {
+        let max_h = (r[3] - (y - r[1])).clamp(APP_ROW, 420.0 - (y - r[1]).min(300.0));
+        let view = app_rows(ui, [r[0], y, r[2], max_h], apps, &mut self.apps, 2);
+        y + view - r[1]
+    }
+
+    fn needs(&self, open: bool) -> Vec<Need> {
+        if open { vec![Need::Audio, Need::Mixer] } else { vec![Need::Audio] }
+    }
+}
+
+/// One app's row in a mixer list, CSS px.
+pub(crate) const APP_ROW: f32 = 44.0;
+
+/// Every app's own volume (`mixer`) in `r` (its height: the most the list takes), scrolled past that (`scroll` id `n`):
+/// icon, name, percent, mute and slider. `levels` holds the levels asked and not reported yet. Returns the height used.
+pub(crate) fn app_rows(ui: &mut Ui, r: [f32; 4], apps: &[Value], levels: &mut HashMap<u32, Pending>, n: u64) -> f32 {
+    let cx = ui.cx;
+    let (text_c, muted_c, accent, small) = (cx.theme.text, cx.theme.muted, cx.theme.accent, cx.size.small);
+    let (list_top, row_h) = (r[1], APP_ROW);
+    let view = (apps.len() as f32 * row_h).min(r[3]);
+    let mut sends = Vec::new();
+    ui.scroll(n, [r[0], list_top, r[2], view], apps.len() as f32 * row_h, |ui, off| {
             for (k, a) in apps.iter().enumerate() {
                 let ry = list_top + k as f32 * row_h - off;
                 let pid = num(a, "pid").unwrap_or(0.0) as u32;
                 let app_muted = flag(a, "muted");
-                let mut p = self.apps.get(&pid).copied();
+                let mut p = levels.get(&pid).copied();
                 let lvl = resolve(&mut p, num(a, "volume"), 1.5).unwrap_or(0.0);
                 match p {
-                    Some(p) => self.apps.insert(pid, p),
-                    None => self.apps.remove(&pid),
+                    Some(p) => levels.insert(pid, p),
+                    None => levels.remove(&pid),
                 };
                 let shown = if app_muted { 0.0 } else { lvl };
                 let ix = ui.at(r, 4.0, 28.0);
@@ -203,20 +225,15 @@ impl DockWidget for Volume {
                 let sw = inner[2] - 38.0;
                 if let Some(v) = ui.slider(100 + pid as u64, [ui.at(inner, 30.0, sw), by - 2.0, sw, 4.0], shown as f32 / 100.0, accent, cx.rtl, 0.02) {
                     let v = (v * 100.0).round() as f64;
-                    self.apps.insert(pid, Pending { value: v, at: Instant::now() });
+                    levels.insert(pid, Pending { value: v, at: Instant::now() });
                     sends.push(Act::AppVolume(pid, v as u32));
                 }
             }
-        });
-        for a in sends {
-            ui.act(a);
-        }
-        y + view - r[1]
+    });
+    for a in sends {
+        ui.act(a);
     }
-
-    fn needs(&self, open: bool) -> Vec<Need> {
-        if open { vec![Need::Audio, Need::Mixer] } else { vec![Need::Audio] }
-    }
+    view
 }
 
 /// One device section of the flyout from `y`: its caps title, then `rows` in 24 px lines, at most 3 on show and the
@@ -296,6 +313,16 @@ impl Brightness {
 }
 
 impl DockWidget for Brightness {
+    /// The smallest tile holds its name and "100%" whole at every bar size.
+    fn width(&mut self, cx: &Cx, m: &mut dyn Measure, span: Span, size: &Size) -> f32 {
+        let fixed = span_width(size, span);
+        if span != Span::One {
+            return fixed;
+        }
+        let name = text_w(m, cx.t("brightness.short"), size.small, 400);
+        fixed.max(name.max(text_w(m, &format::percent(cx.lang, 100.0), size.font + 4.0, 600)) + 48.0)
+    }
+
     fn tile(&mut self, ui: &mut Ui, r: [f32; 4], span: Span) {
         let cx = ui.cx;
         let list = self.displays(cx);
@@ -314,12 +341,17 @@ impl DockWidget for Brightness {
         let main = list.first().map(|d| d.2);
         let cy = r[1] + r[3] / 2.0;
         let pad = 10.0;
-        ui.glyph(if main.is_some_and(|v| v < 40.0) { '\u{EC8A}' } else { glyph::SUN }, 18.0, ui.at(r, pad, 18.0) + 9.0, cy, AMBER);
+        let sun = if main.is_some_and(|v| v < 40.0) { '\u{EC8A}' } else { glyph::SUN };
+        let big = main.map_or_else(|| "–".to_string(), |v| format::percent(cx.lang, v));
+        if let Some((x, y)) = ui.stacked(r, span, &big, cx.theme.text) {
+            ui.glyph(sun, 16.0, x, y, AMBER);
+            return;
+        }
+        ui.glyph(sun, 18.0, ui.at(r, pad, 18.0) + 9.0, cy, AMBER);
         let w = r[2] - pad * 2.0 - 26.0;
         let x = ui.at(r, pad + 26.0, w);
         let loaded = !cx.data.get("brightness").is_null();
         if span == Span::One {
-            let big = main.map_or_else(|| "–".to_string(), |v| format::percent(cx.lang, v));
             ui.label_ltr(&big, cx.size.font + 4.0, 600, x, w, cy - crate::widgets::ls(5.0), if cx.rtl { Align::End } else { Align::Start }, cx.theme.text);
             let sub = if main.is_none() && loaded { cx.t("brightness.none") } else { cx.t("brightness.short") };
             ui.label(sub, cx.size.small, 400, x, w, cy + crate::widgets::ls(10.0), Align::Start, cx.theme.muted);
@@ -436,5 +468,37 @@ impl DockWidget for Mic {
 
     fn needs(&self, _open: bool) -> Vec<Need> {
         vec![Need::Mic]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dock::Button;
+    use crate::i18n::Lang;
+    use crate::widgets::ui::{Input, pointer};
+
+    /// The devices a click at `p` in the volume flyout switches to, on a PC with 13 outputs and 11 microphones.
+    fn picked(p: (f32, f32)) -> Vec<String> {
+        let many = |kind: &str, n: usize| (0..n).map(|i| serde_json::json!({ "id": format!("{kind}{i}"), "name": "x", "isDefault": i == 0 })).collect::<Vec<_>>();
+        let mut data = crate::widgets::Data::default();
+        data.apply("audio:state", serde_json::json!({ "available": true, "volume": 50, "muted": false, "devices": many("out", 13), "inputs": many("mic", 11) }));
+        let (mut input, mut acts, mut volume) = (Input::default(), Vec::new(), Volume::default());
+        let mut frame = |input: &mut Input| pointer::with_data(input, Lang::En, &data, &mut acts, |ui| volume.flyout(ui, [0.0, 0.0, 300.0, 600.0]));
+        frame(&mut input);
+        input.pointer_down(Button::Left, p);
+        frame(&mut input);
+        input.pointer_up(Button::Left, p);
+        frame(&mut input);
+        acts.into_iter().filter_map(|a| if let Act::AudioDevice(id) = a { Some(id) } else { None }).collect()
+    }
+
+    #[test]
+    fn only_the_device_row_under_the_pointer_is_picked() {
+        assert_eq!(picked((100.0, 94.0)), ["out1"]);
+        // The outputs scrolled out of their list lie under the microphones, and both lists under the apps.
+        assert_eq!(picked((100.0, 190.0)), ["mic1"]);
+        assert_eq!(picked((100.0, 250.0)), [""; 0]);
+        assert_eq!(picked((100.0, 330.0)), [""; 0]);
     }
 }

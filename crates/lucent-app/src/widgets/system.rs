@@ -9,7 +9,7 @@ use serde_json::Value;
 use super::data::{flag, list, num, text};
 use super::format;
 use super::ui::{AMBER, GREEN, PURPLE, RED, Ui, glyph, text_w};
-use super::{Act, Cx, DockWidget, Need, Span, span_width};
+use super::{Act, Cx, DockWidget, Need, Span, option_choice, span_width};
 use crate::dock::Measure;
 use crate::ui::paint::Align;
 use crate::ui::theme::Size;
@@ -91,18 +91,27 @@ impl Kind {
         let dash = || "–".to_string();
         match self {
             Kind::Cpu => num(s, "cpuPercent").map_or_else(dash, |v| format::percent(l, v)),
+            Kind::Ram if cx.opt("unit") == Some("percent") => match (num(s, "ramUsedGb"), num(s, "ramTotalGb")) {
+                (Some(u), Some(t)) if t > 0.0 => format::percent(l, u / t * 100.0),
+                _ => dash(),
+            },
             Kind::Ram => num(s, "ramUsedGb").map_or_else(dash, |v| format::gb(l, (v * 10.0).round() / 10.0)),
             Kind::Gpu => num(s, "gpuPercent").map_or_else(dash, |v| format::percent(l, v)),
+            Kind::Temp if cx.opt("unit") == Some("f") => num(s, "cpuTempC").map_or_else(dash, |v| format!("{}°F", (v * 9.0 / 5.0 + 32.0).round())),
             Kind::Temp => num(s, "cpuTempC").map_or_else(dash, |v| format!("{}°C", v.round())),
             Kind::Network => num(s, "netDownBps").map_or_else(dash, |v| format::bps(l, v)),
             Kind::Battery => num(s, "batteryPercent").map_or_else(|| cx.t("metric.plugged").to_string(), |v| format::percent(l, v)),
+            Kind::Storage if cx.opt("show") == Some("used") => match (num(s, "diskFreeGb"), num(s, "diskTotalGb")) {
+                (Some(free), Some(total)) => format::gb(l, ((total - free) * 10.0).round() / 10.0),
+                _ => dash(),
+            },
             Kind::Storage => num(s, "diskFreeGb").map_or_else(dash, |v| format::gb(l, v)),
         }
     }
 
     /// The widest reading (`WIDEST`): the value slot of a 1x1 capsule never grows.
     fn widest(self, cx: &Cx) -> String {
-        let w = serde_json::json!({ "cpuPercent": 100, "gpuPercent": 100, "ramUsedGb": 88.8, "cpuTempC": 100, "netDownBps": 999.9 * 1048576.0,
+        let w = serde_json::json!({ "cpuPercent": 100, "gpuPercent": 100, "ramUsedGb": 88.8, "ramTotalGb": 88.8, "cpuTempC": 100, "netDownBps": 999.9 * 1048576.0,
             "batteryPercent": 100, "diskFreeGb": 888.8 });
         self.format(cx, &w)
     }
@@ -155,7 +164,7 @@ pub fn metric_png(key: &str) -> Option<&'static [u8]> {
     METRIC_ICONS.iter().find(|(k, _)| *k == key).map(|(_, png)| *png)
 }
 
-fn battery_glyph(s: Option<&Value>) -> char {
+pub fn battery_glyph(s: Option<&Value>) -> char {
     let Some(s) = s else { return glyph::BATTERY };
     if flag(s, "charging") {
         return glyph::CHARGING;
@@ -374,7 +383,7 @@ impl DockWidget for Metric {
         let (font, small) = (cx.size.font, cx.size.small);
         let cy = r[1] + r[3] / 2.0;
         let icon_c = if self.kind == Kind::Network && last.is_some_and(|s| text(s, "networkType") == "disconnected") { RED } else { color };
-        if self.kind == Kind::Storage {
+        if self.kind == Kind::Storage && !(span == Span::One && cx.settings.side()) {
             let Some(s) = last else { return };
             let pad = 10.0;
             ui.glyph(glyph::DRIVE, 16.0, ui.at(r, pad, 16.0) + 8.0, cy, color);
@@ -387,12 +396,29 @@ impl DockWidget for Metric {
             return;
         }
         let value = last.map_or_else(|| "–".to_string(), |s| self.kind.format(cx, s));
+        if self.kind != Kind::Network
+            && let Some((x, y)) = ui.stacked(r, span, &value, text_c)
+        {
+            let full = |s: &Value| num(s, "diskFreeGb").zip(num(s, "diskTotalGb")).is_some_and(|(free, total)| free < total * 0.1);
+            self.kind.icon(ui, last, x, y, if self.kind == Kind::Storage && last.is_some_and(full) { RED } else { icon_c });
+            return;
+        }
         if span == Span::One {
-            self.kind.icon(ui, last, ui.at(r, 8.0, 16.0) + 8.0, cy, icon_c);
-            if self.kind == Kind::Network {
+            let net = (self.kind == Kind::Network).then(|| {
                 let s = last.cloned().unwrap_or_default();
-                let down = format!("↓ {}", format::bps(cx.lang, num(&s, "netDownBps").unwrap_or(0.0)));
-                let up = format!("↑ {}", format::bps(cx.lang, num(&s, "netUpBps").unwrap_or(0.0)));
+                let of = |arrow: &str, key: &str| format!("{arrow} {}", format::bps(cx.lang, num(&s, key).unwrap_or(0.0)));
+                (of("↓", "netDownBps"), of("↑", "netUpBps"))
+            });
+            // On a side bar the two speeds take the whole tile: their arrows say enough without the icon.
+            if let (Some((down, up)), true) = (&net, cx.settings.side()) {
+                let w = r[2] - 4.0;
+                let size = (small * w / ui.measure(down, small, 600).max(ui.measure(up, small, 600)).max(1.0)).clamp(small * 0.75, small);
+                ui.label_ltr(down, size, 600, r[0] + 2.0, w, cy - small * 0.6, Align::Center, text_c);
+                ui.label_ltr(up, size, 400, r[0] + 2.0, w, cy + small * 0.6, Align::Center, muted);
+                return;
+            }
+            self.kind.icon(ui, last, ui.at(r, 8.0, 16.0) + 8.0, cy, icon_c);
+            if let Some((down, up)) = net {
                 let w = r[2] - 40.0;
                 let x = ui.at(r, 32.0, w);
                 ui.label_ltr(&down, small, 600, x, w, cy - small * 0.6, Align::End, text_c);
@@ -405,7 +431,8 @@ impl DockWidget for Metric {
             return;
         }
         let pad = 10.0;
-        let spark_w = if span == Span::Three { 170.0 } else { 72.0 };
+        let view = if self.kind == Kind::Network { "graph" } else { cx.opt("view").unwrap_or("graph") };
+        let spark_w = if view == "number" { 0.0 } else if span == Span::Three { 170.0 } else { 72.0 };
         self.kind.icon(ui, last, ui.at(r, pad, 16.0) + 8.0, cy, icon_c);
         let tw = r[2] - pad * 2.0 - 24.0 - spark_w - 8.0;
         let tx = ui.at(r, pad + 24.0, tw);
@@ -428,11 +455,37 @@ impl DockWidget for Metric {
         };
         // Charts read left to right in every language.
         let sx = if cx.rtl { r[0] + pad } else { r[0] + r[2] - pad - spark_w };
-        ui.spark([sx, cy - crate::widgets::ls(11.0), spark_w, 22.0], values, max, color);
+        match view {
+            "number" => {}
+            "bar" => {
+                let v = last.and_then(|s| num(s, self.kind.key())).unwrap_or(0.0) as f32;
+                ui.progress_ltr([sx, cy - 2.0, spark_w, 4.0], (v / max.unwrap_or(100.0)).clamp(0.0, 1.0), color);
+            }
+            _ => ui.spark([sx, cy - crate::widgets::ls(11.0), spark_w, 22.0], values, max, color),
+        }
     }
 
     fn flyout_width(&self, _cx: &Cx) -> Option<f32> {
         Some(if self.kind == Kind::Battery { 260.0 } else { 400.0 })
+    }
+
+    fn options(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
+        let cx = ui.cx;
+        let mut y = r[1];
+        if self.kind == Kind::Storage {
+            let now = cx.opt("show").unwrap_or("free");
+            y += option_choice(ui, r, y, "show", cx.t("wopt.show"), &[("free", cx.t("wopt.free")), ("used", cx.t("wopt.used"))], now);
+            return y - r[1];
+        }
+        let now = cx.opt("view").unwrap_or("graph");
+        y += option_choice(ui, r, y, "view", cx.t("wopt.view"), &[("graph", cx.t("wopt.graph")), ("bar", cx.t("wopt.bar")), ("number", cx.t("wopt.number"))], now);
+        y += ui.wrapped(cx.t("wopt.viewHint"), 10.5, 400, r[0], r[2], y, 14.0, cx.theme.faint) + 10.0;
+        match self.kind {
+            Kind::Ram => y += option_choice(ui, r, y, "unit", cx.t("wopt.unit"), &[("gb", cx.t("wopt.gb")), ("percent", "%")], cx.opt("unit").unwrap_or("gb")),
+            Kind::Temp => y += option_choice(ui, r, y, "unit", cx.t("wopt.unit"), &[("c", "°C"), ("f", "°F")], cx.opt("unit").unwrap_or("c")),
+            _ => {}
+        }
+        y - r[1]
     }
 
     fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
@@ -499,7 +552,12 @@ impl DockWidget for Top {
         let (font, small) = (cx.size.font, cx.size.small);
         let cy = r[1] + r[3] / 2.0;
         let pad = 10.0;
-        ui.glyph(if self.cpu { glyph::CPU } else { glyph::RAM }, 16.0, ui.at(r, pad, 16.0) + 8.0, cy, color);
+        let icon = if self.cpu { glyph::CPU } else { glyph::RAM };
+        if let Some((x, y)) = ui.stacked(r, span, rows.first().map_or("–", |p| &p.1), text_c) {
+            ui.glyph(icon, 16.0, x, y, color);
+            return;
+        }
+        ui.glyph(icon, 16.0, ui.at(r, pad, 16.0) + 8.0, cy, color);
         let label = cx.t(if self.cpu { "widget.top-cpu.name" } else { "widget.top-ram.name" });
         let mut w = r[2] - pad * 2.0 - 24.0;
         if shown.is_empty() {
@@ -545,12 +603,16 @@ impl DockWidget for Top {
 struct Keyboard;
 
 impl DockWidget for Keyboard {
-    fn tile(&mut self, ui: &mut Ui, r: [f32; 4], _span: Span) {
+    fn tile(&mut self, ui: &mut Ui, r: [f32; 4], span: Span) {
         let cx = ui.cx;
         if ui.card(r, true) {
             ui.toggle_flyout = true;
         }
         let code = cx.data.sample().map(|s| text(s, "keyboardLayout")).filter(|s| !s.is_empty()).unwrap_or("–");
+        if let Some((x, y)) = ui.stacked(r, span, code, cx.theme.text) {
+            ui.glyph(glyph::KEYBOARD, 15.0, x, y, cx.theme.muted);
+            return;
+        }
         let cy = r[1] + r[3] / 2.0;
         let w = text_w(ui.m, code, cx.size.font, 600);
         let total = 15.0 + 6.0 + w;
@@ -619,6 +681,29 @@ struct Toggles {
 /// Every switch the tile can show (Settings › Widgets picks them).
 pub const QUICK_TOGGLES: [&str; 7] = ["wifi", "bluetooth", "hotspot", "focus", "mic", "saver", "dark"];
 
+/// The switches this tile shows, in order: its own choice (« Paramètres du widget »), else Settings › Widgets.
+fn chosen_toggles(s: &lucent_core::storage::settings::Settings, instance: &str) -> Vec<&'static str> {
+    let known = |id: &str| QUICK_TOGGLES.iter().copied().find(|q| *q == id);
+    let v: Vec<&'static str> = match super::opt(s, instance, "toggles") {
+        Some(own) => own.split(',').filter_map(known).collect(),
+        None => s.quick_toggles.iter().filter_map(|id| known(id)).collect(),
+    };
+    if v.is_empty() { vec!["wifi", "bluetooth", "hotspot", "focus"] } else { v }
+}
+
+/// A switch's name in the options list (the Settings › Widgets names).
+fn toggle_name(cx: &Cx, id: &str) -> &'static str {
+    match id {
+        "wifi" => "Wi-Fi",
+        "bluetooth" => "Bluetooth",
+        "hotspot" => cx.t("settings.toggleHotspot"),
+        "focus" => cx.t("settings.toggleFocus"),
+        "mic" => cx.t("settings.toggleMic"),
+        "saver" => cx.t("settings.toggleSaver"),
+        _ => cx.t("settings.toggleDark"),
+    }
+}
+
 #[derive(Default, Clone, Copy, PartialEq)]
 enum Radio {
     #[default]
@@ -679,8 +764,7 @@ impl DockWidget for Toggles {
         let show_label = span == Span::Three;
         let net = last.map_or("wifi", |s| text(s, "networkType"));
         let dnd = self.dnd.unwrap_or(cx.settings.do_not_disturb);
-        let chosen: Vec<&str> = cx.settings.quick_toggles.iter().map(String::as_str).filter(|id| QUICK_TOGGLES.contains(id)).collect();
-        let chosen = if chosen.is_empty() { vec!["wifi", "bluetooth", "hotspot", "focus"] } else { chosen };
+        let chosen = chosen_toggles(cx.settings, cx.instance);
         let pills: Vec<(char, &str, Option<bool>, &str)> = chosen
             .iter()
             .map(|id| match *id {
@@ -693,21 +777,26 @@ impl DockWidget for Toggles {
                 _ => (glyph::SUN, lucent_core::i18n::bi(cx.lang, "Sombre", "Dark"), self.extra(cx, 2), "dark"),
             })
             .collect();
-        let n = pills.len() as f32;
-        let w = (r[2] - pad * 2.0 - (n - 1.0) * 4.0) / n;
+        // A side bar's tile is one unit wide: more than two switches go in two rows.
+        let rows = if cx.settings.side() && pills.len() > 2 { 2 } else { 1 };
+        let gap = if rows == 2 { 2.0 } else { 4.0 };
+        let cols = pills.len().div_ceil(rows);
+        let w = (r[2] - pad * 2.0 - (cols as f32 - 1.0) * gap) / cols as f32;
+        let h = (r[3] - pad * 2.0 - (rows as f32 - 1.0) * gap) / rows as f32;
+        let icon = w.min(h).min(15.0);
         for (i, (g, label, on, id)) in pills.into_iter().enumerate() {
-            let x = ui.at(r, pad + i as f32 * (w + 4.0), w);
-            let pr = [x, r[1] + pad, w, r[3] - pad * 2.0];
+            let x = ui.at(r, pad + (i % cols) as f32 * (w + gap), w);
+            let pr = [x, r[1] + pad + (i / cols) as f32 * (h + gap), w, h];
             let hover = ui.hovered(pr) && on.is_some();
             let fill = if on == Some(true) { cx.theme.accent } else if hover { cx.theme.card_hover } else { [0.0; 4] };
-            ui.quad(lucent_render::Quad::new(pr[0], pr[1], pr[2], pr[3], fill).radius(10.0));
-            let color = if on == Some(true) { [1.0; 4] } else if on.is_none() { cx.theme.faint } else { cx.theme.text };
+            ui.quad(lucent_render::Quad::new(pr[0], pr[1], pr[2], pr[3], fill).radius(10.0_f32.min(h / 2.0)));
+            let color = if on == Some(true) { crate::ui::theme::ink_on(cx.theme.accent) } else if on.is_none() { cx.theme.faint } else { cx.theme.text };
             let cy = pr[1] + pr[3] / 2.0;
             if show_label {
                 ui.glyph(g, 15.0, x + w / 2.0, cy - crate::widgets::ls(6.0), color);
                 ui.label(label, cx.size.small - 1.0, 400, x + 2.0, w - 4.0, cy + crate::widgets::ls(9.0), Align::Center, color);
             } else {
-                ui.glyph(g, 15.0, x + w / 2.0, cy, color);
+                ui.glyph(g, icon, x + w / 2.0, cy, color);
             }
             if on.is_some() && ui.clicked(pr) {
                 let next = on != Some(true);
@@ -743,6 +832,44 @@ impl DockWidget for Toggles {
 
     fn flyout_width(&self, _cx: &Cx) -> Option<f32> {
         Some(320.0)
+    }
+
+    /// Which switches, and their order: the shown ones first (arrows move them), then the others.
+    fn options(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
+        let cx = ui.cx;
+        let (text_c, muted) = (cx.theme.text, cx.theme.muted);
+        let on = chosen_toggles(cx.settings, cx.instance);
+        let rows: Vec<&'static str> = on.iter().copied().chain(QUICK_TOGGLES.iter().copied().filter(|q| !on.contains(q))).collect();
+        ui.label(cx.t("wopt.toggles"), 12.0, 600, r[0], r[2], r[1] + 8.0, Align::Start, muted);
+        let mut y = r[1] + 22.0;
+        let mut next: Option<Vec<&str>> = None;
+        for (k, &id) in rows.iter().enumerate() {
+            let cy = y + 16.0;
+            let shown = k < on.len();
+            ui.label(toggle_name(cx, id), 12.5, 500, ui.at(r, 0.0, r[2] - 110.0), r[2] - 110.0, cy, Align::Start, if shown { text_c } else { muted });
+            if shown {
+                // Order follows the reading direction of the tile, so the arrows keep their meaning in RTL.
+                for (dx, g, to) in [(104.0, glyph::UP, k.checked_sub(1)), (76.0, glyph::DOWN, Some(k + 1).filter(|&j| j < on.len()))] {
+                    let Some(to) = to else { continue };
+                    if ui.icon_button([ui.at(r, r[2] - dx, 26.0), cy - 13.0, 26.0, 26.0], g, 11.0, muted, None) {
+                        let mut v = on.clone();
+                        v.swap(k, to);
+                        next = Some(v);
+                    }
+                }
+            }
+            // The last shown switch stays: an empty tile would fall back to the defaults.
+            if ui.toggle(ui.at(r, r[2] - 34.0, 34.0), cy, shown) && !(shown && on.len() == 1) {
+                let mut v = on.clone();
+                if shown { v.retain(|x| *x != id) } else { v.push(id) }
+                next = Some(v);
+            }
+            y += 32.0;
+        }
+        if let Some(v) = next {
+            ui.act(Act::WidgetOption(cx.instance.to_string(), "toggles", v.join(",")));
+        }
+        y - r[1]
     }
 
     fn flyout(&mut self, ui: &mut Ui, r: [f32; 4]) -> f32 {
@@ -897,7 +1024,20 @@ pub(super) fn radio_list(ui: &mut Ui, r: [f32; 4], start: f32, i: usize, on: Opt
                     let row = [r[0], ry, r[2], 34.0];
                     let name = if i == 0 { text(it, "ssid") } else { text(it, "name") };
                     let connected = flag(it, "connected");
-                    if ui.row(row) {
+                    let row_hit = ui.row(row);
+                    let inner = [r[0] + 8.0, ry, r[2] - 16.0, 34.0];
+                    // The network in use gets « Disconnect » at the row's end; the rest of the row still opens Settings.
+                    let mut tw = inner[2] - 24.0;
+                    let mut leave = false;
+                    if i == 0 && connected {
+                        let end = if cx.rtl { inner[0] } else { inner[0] + inner[2] };
+                        let (b, go) = ui.pill_button(end, ry + 17.0, cx.t("net.disconnect"), 11.0, !cx.rtl);
+                        tw -= b[2] + 8.0;
+                        leave = go;
+                    }
+                    if leave {
+                        ui.act(Act::WifiDisconnect);
+                    } else if row_hit {
                         if i == 0 && !connected {
                             ui.act(Act::WifiConnect(name.to_string()));
                         } else {
@@ -905,11 +1045,9 @@ pub(super) fn radio_list(ui: &mut Ui, r: [f32; 4], start: f32, i: usize, on: Opt
                             ui.close_flyout = true;
                         }
                     }
-                    let inner = [r[0] + 8.0, ry, r[2] - 16.0, 34.0];
                     let g = if i == 0 { glyph::WIFI } else { glyph::BLUETOOTH };
                     ui.glyph(g, 14.0, ui.at(inner, 0.0, 14.0) + 7.0, ry + 17.0, if connected { cx.theme.accent } else { muted });
                     let sub = if connected { cx.t("sysmenu.connected") } else if i == 0 && flag(it, "secured") { cx.t("net.secured") } else { "" };
-                    let tw = inner[2] - 24.0;
                     let tx = ui.at(inner, 24.0, tw);
                     if sub.is_empty() {
                         ui.label(name, T, 600, tx, tw, ry + 17.0, Align::Start, text_c);
@@ -933,4 +1071,24 @@ pub(super) fn radio_list(ui: &mut Ui, r: [f32; 4], start: f32, i: usize, on: Opt
         let label = if i == 0 { cx.tf("sysmenu.openSettings", &[("label", "Wi-Fi")]) } else { cx.t("bt.manage").to_string() };
         ui.label(&label, 12.0, 600, more[0] + 8.0, more[2] - 16.0, more[1] + 14.0, Align::Start, cx.theme.accent);
         y + 36.0
+}
+
+#[cfg(test)]
+mod options_tests {
+    use super::chosen_toggles;
+    use lucent_core::storage::settings::Settings;
+
+    #[test]
+    fn each_quick_toggles_tile_keeps_its_own_switches() {
+        let mut s = Settings::default();
+        s.quick_toggles = vec!["mic".into(), "dark".into()];
+        // No choice of its own: the global list.
+        assert_eq!(chosen_toggles(&s, "a"), ["mic", "dark"]);
+        s.widget_options.entry("b".into()).or_default().insert("toggles".into(), "dark,wifi,nope".into());
+        // Its own order, unknown ids dropped; the other tile is untouched.
+        assert_eq!(chosen_toggles(&s, "b"), ["dark", "wifi"]);
+        assert_eq!(chosen_toggles(&s, "a"), ["mic", "dark"]);
+        s.widget_options.get_mut("b").unwrap().insert("toggles".into(), String::new());
+        assert_eq!(chosen_toggles(&s, "b"), ["wifi", "bluetooth", "hotspot", "focus"]);
+    }
 }
