@@ -39,6 +39,8 @@ pub enum Event {
     SearchHotkey,
     /// The dictation shortcut.
     DictationHotkey,
+    /// The shortcut that hides or shows the bar (`barHotkey`).
+    BarHotkey,
     /// A volume arrived or left (`WM_DEVICECHANGE`): refresh the USB widget immediately when active.
     DevicesChanged,
     /// Laptop panel brightness changed outside Lucent (`PBT_POWERSETTINGCHANGE`): refresh brightness when active.
@@ -182,6 +184,7 @@ pub fn start_sentinel<E: From<Event> + 'static + Send + std::fmt::Debug>(proxy: 
             }
             SentinelEvent::SearchHotkey => Event::SearchHotkey,
             SentinelEvent::DictationHotkey => Event::DictationHotkey,
+            SentinelEvent::BarHotkey => Event::BarHotkey,
             SentinelEvent::DevicesChanged => Event::DevicesChanged,
             SentinelEvent::BrightnessChanged(_) => Event::BrightnessChanged,
             _ => return,

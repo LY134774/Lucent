@@ -26,11 +26,29 @@ pub struct Fired {
     dirty: bool,
 }
 
+fn alert_window(reset: i64) -> i64 {
+    (reset + 5 * MINUTE).div_euclid(10 * MINUTE) * 10
+}
+
+fn legacy_alert_key(key: &str) -> Option<String> {
+    let (provider, tail) = key.strip_prefix("ai:")?.split_once(':')?;
+    let (tier, tail) = tail.split_once(':')?;
+    let (date, level) = tail.rsplit_once(':')?;
+    Some(format!("ai:{provider}:{tier}:{}:{level}", alert_window(ms(date)?)))
+}
+
 impl Fired {
     pub fn load(json: Option<&str>, now_ms: i64) -> Fired {
         let mut map: HashMap<String, i64> = json.and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
         map.retain(|_, t| now_ms - *t < KEEP_MS);
-        Fired { map, dirty: false }
+        // 3.1.9 used the raw RFC3339 reset in alert keys. Keep restoration keys exact.
+        let mut normalized = HashMap::new();
+        for (key, time) in map {
+            let key = legacy_alert_key(&key).unwrap_or(key);
+            let last = normalized.entry(key).or_insert(time);
+            *last = (*last).max(time);
+        }
+        Fired { map: normalized, dirty: false }
     }
 
     /// True the first time `key` is seen.
@@ -121,10 +139,18 @@ pub mod burn {
     /// `recordBurn`: samples of the last 6 h; a new window (other reset, or a drop of more than 5 points) starts over.
     pub fn record(samples: &mut Vec<Sample>, percent: f64, reset: Option<&str>, now: i64) {
         samples.retain(|s| now - s.t < 6 * 3_600_000);
-        if samples.last().is_some_and(|l| l.reset.as_deref() != reset || percent < l.p - 5.0) {
-            samples.clear();
+        // Some services give the same reset a little differently at every read: the window lasts until the first one is
+        // due, else each read looked like a new window and warned again (#275).
+        let mut reset = reset.map(String::from);
+        if let Some(last) = samples.last() {
+            let running = reset.is_some() && last.reset.as_deref().and_then(super::ms).is_some_and(|due| now < due);
+            if percent < last.p - 5.0 || (reset != last.reset && !running) {
+                samples.clear();
+            } else {
+                reset.clone_from(&last.reset);
+            }
         }
-        samples.push(Sample { t: now, p: percent, reset: reset.map(String::from) });
+        samples.push(Sample { t: now, p: percent, reset });
         if samples.len() > 120 {
             samples.drain(..samples.len() - 120);
         }
@@ -173,6 +199,8 @@ pub fn ai_alert(provider: &str, tier: &str, percent: f64, resets: Option<&str>, 
         return None;
     }
     let depletion = burn::depletion(samples);
+    // The window's reset, as first read (`burn::record`).
+    let resets = samples.last().and_then(|s| s.reset.as_deref()).or(resets);
     let reset_at = resets.and_then(ms);
     let hours_left = depletion.map(|d| (d - now) as f64 / 3_600_000.0);
     let before_reset = depletion.is_some_and(|d| reset_at.is_none_or(|r| d < r));
@@ -186,7 +214,9 @@ pub fn ai_alert(provider: &str, tier: &str, percent: f64, resets: Option<&str>, 
         Some(AiLevel::Warn) => "warn",
         None => "projected",
     };
-    Some(AiAlert { level, depletion, once: format!("ai:{provider}:{tier}:{}:{tag}", resets.unwrap_or("none")) })
+    // To the nearest 10 minutes: the samples last 6 hours, and the reset read after them differs by seconds.
+    let window = reset_at.map(|r| alert_window(r).to_string());
+    Some(AiAlert { level, depletion, once: format!("ai:{provider}:{tier}:{}:{tag}", window.as_deref().unwrap_or("none")) })
 }
 
 /// Burn samples of every provider tier (`provider:tier` -> samples), kept in `kv.automation_burn`.
@@ -393,12 +423,41 @@ mod tests {
     }
 
     #[test]
+    fn legacy_alerts_do_not_repeat_after_upgrade() {
+        let old = "2026-12-08T10:00:01+00:00";
+        let now = ms(old).unwrap() - MINUTE;
+        let history = format!(r#"{{"ai:minimax:weekly:{old}:warn":{now},"restored:minimax:weekly:123":{now}}}"#);
+        let mut fired = Fired::load(Some(&history), now);
+        let key = |p, at| ai_alert("minimax", "weekly", p, Some(at), &[], &Default::default(), now).unwrap().once;
+        assert!(!fired.once(&key(85.0, "2026-12-08T10:00:03Z"), now));
+        assert!(!fired.once("restored:minimax:weekly:123", now));
+        assert!(fired.once(&key(95.0, old), now));
+        assert!(!fired.once(&key(95.0, old), now));
+        assert!(fired.once(&key(85.0, "2026-12-15T10:00:00Z"), now));
+    }
+
+    #[test]
     fn ai_alerts_warn_by_level_or_projection_once_per_window() {
         let rule = AiLimitRule::default();
         let none: Vec<burn::Sample> = Vec::new();
         assert!(ai_alert("claude", "weekly", 40.0, Some("2026-12-08T10:00:00Z"), &none, &rule, 0).is_none());
         let w = ai_alert("claude", "weekly", 86.0, Some("2026-12-08T10:00:00Z"), &none, &rule, 0).unwrap();
-        assert_eq!((w.level, w.once.as_str()), (Some(AiLevel::Warn), "ai:claude:weekly:2026-12-08T10:00:00Z:warn"));
+        let at = ms("2026-12-08T10:00:00Z").unwrap() / MINUTE;
+        assert_eq!((w.level, w.once), (Some(AiLevel::Warn), format!("ai:claude:weekly:{at}:warn")));
+        // The same reset, read a second apart or counted from now again: one warning, until it is due (#275).
+        let mut seen = std::collections::HashSet::new();
+        let mut samples = Vec::new();
+        let start = ms("2026-12-08T05:00:00Z").unwrap();
+        for i in 0..60 {
+            let now = start + i * 2 * MINUTE;
+            let moving = chrono::DateTime::from_timestamp_millis(now + 5 * 3_600_000 + i * 700).unwrap().to_rfc3339();
+            burn::record(&mut samples, 86.0, Some(&moving), now);
+            seen.insert(ai_alert("minimax", "five_hour", 86.0, Some(&moving), &samples, &rule, now).unwrap().once);
+        }
+        assert_eq!(seen.len(), 1);
+        let next = "2026-12-08T15:00:30Z";
+        burn::record(&mut samples, 86.0, Some(next), start + 5 * 3_600_000 + MINUTE);
+        assert!(!seen.contains(&ai_alert("minimax", "five_hour", 86.0, Some(next), &samples, &rule, start + 5 * 3_600_000 + MINUTE).unwrap().once), "the next window warns again");
         assert_eq!(ai_alert("claude", "weekly", 96.0, None, &none, &rule, 0).unwrap().level, Some(AiLevel::Critical));
         // 60 % but burning 10 points per 10 minutes: out in 40 minutes, inside the 24 h horizon and before the reset.
         let rising = vec![burn::Sample { t: 0, p: 50.0, reset: None }, burn::Sample { t: 10 * MINUTE, p: 60.0, reset: None }];

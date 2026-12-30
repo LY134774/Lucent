@@ -342,13 +342,100 @@ fn parse(q: &str) -> Said {
     s
 }
 
-/// The rows for a query: its commands, then a web search it asks for. The menus ask on every frame: the last answer is
-/// kept.
+/// A delay said in the text (« en 30 minutos », « 2h », « half an hour »), in minutes, and the text without it.
+fn delay(q: &str) -> Option<(u32, String)> {
+    const PHRASES: &[(&str, u32)] = &[
+        ("half an hour", 30), ("half hour", 30), ("une demi heure", 30), ("demi heure", 30), ("media hora", 30), ("meia hora", 30), ("mezz ora", 30), ("mezzora", 30), ("einer halben stunde", 30), ("halben stunde", 30),
+        ("an hour", 60), ("one hour", 60), ("une heure", 60), ("una hora", 60), ("uma hora", 60), ("un ora", 60), ("einer stunde", 60),
+    ];
+    // Hours first: « h » alone, then the words; minutes likewise. Spelt as `norm` leaves them.
+    const HOURS: &[&str] = &["hour", "hr", "heure", "hora", "ora", "ore", "stunde", "std", "saat", "uur", "uren", "час", "годин", "год", "ساع", "時間", "时", "小时", "小時", "시간", "שע", "godz"];
+    const MINUTES: &[&str] = &["min", "dakika", "dk", "мин", "минут", "хв", "دقيق", "دقاي", "دقائ", "分", "분", "דק"];
+    let text = norm(q).replace(['\'', '’', '-'], " ");
+    for (p, m) in PHRASES {
+        if let Some(i) = format!(" {text} ").find(&format!(" {p} ")) {
+            let end = (i + p.len()).min(text.len());
+            return Some((*m, format!("{} {}", &text[..i], &text[end..])));
+        }
+    }
+    let digit = text.find(|c: char| c.is_ascii_digit())?;
+    let after = text[digit..].find(|c: char| !c.is_ascii_digit() && c != '.' && c != ',').map(|i| digit + i)?;
+    let n: f32 = text[digit..after].trim_end_matches(['.', ',']).replace(',', ".").parse().ok()?;
+    let unit = text[after..].trim_start();
+    let word = unit.split(|c: char| !c.is_alphabetic()).next().unwrap_or_default();
+    let is = |l: &[&str]| l.iter().any(|u| word.starts_with(u));
+    let mut end = text.len() - unit.len() + word.len();
+    if word.chars().any(glued) {
+        // No spaces there: only the unit goes, the rest of the « word » is the order.
+        let u = HOURS.iter().chain(MINUTES).filter(|u| word.starts_with(**u)).max_by_key(|u| u.len())?;
+        end = text.len() - unit.len() + u.len();
+    }
+    let hours = matches!(word, "h" | "u") || is(HOURS);
+    if !hours && !is(MINUTES) {
+        return None;
+    }
+    let mut minutes = if hours { n * 60.0 } else { n };
+    // « 1h30 », « 1 h 30 min ».
+    if hours {
+        let rest = text[end..].trim_start();
+        let d = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        if let Ok(m) = rest[..d].parse::<u32>() {
+            minutes += m.min(59) as f32;
+            let tail = rest[d..].trim_start();
+            let w = tail.split(|c: char| !c.is_alphabetic()).next().unwrap_or_default();
+            end = text.len() - tail.len() + if MINUTES.iter().any(|u| w.starts_with(u)) { w.len() } else { 0 };
+        }
+    }
+    let minutes = minutes.round();
+    (1.0..=24.0 * 60.0).contains(&minutes).then(|| (minutes as u32, format!("{} {}", &text[..digit], &text[end..])))
+}
+
+/// Parse a delayed power action without running it.
+pub fn planned_power(q: &str, lang: Lang) -> Option<(PowerAction, u32)> {
+    let (minutes, rest) = delay(q)?;
+    // The words left around the delay (« en », « dentro de », « in », « nach »).
+    let around = ["en", "in", "dans", "dentro de", "dentro", "em", "daqui a", "tra", "fra", "within", "after", "over", "za", "через", "بعد", "후에", "後に", "后", "後", "icinde", "sonra"];
+    let mut rest = rest.split_whitespace().collect::<Vec<_>>().join(" ");
+    for a in around {
+        rest = if a.chars().any(glued) { rest.replace(a, " ") } else { format!(" {rest} ").replace(&format!(" {a} "), " ") }.trim().to_string();
+    }
+    let action = says(&rest, lang).into_iter().find_map(|s| match s.act {
+        Act::Power(a) if a != PowerAction::Lock => Some(a),
+        _ => None,
+    })?;
+    Some((action, minutes))
+}
+
+/// The rows for a query, cached between frames.
 pub fn rows(q: &str, lang: Lang) -> Vec<Say> {
+    let mut rows = kept_rows(q, lang);
+    // A planned shut down is dropped from here too. Never kept: its label counts down.
+    if asks_cancel(q, lang) || rows.iter().any(|s| matches!(s.act, Act::Power(_) | Act::PowerIn(..))) {
+        if let Some(title) = crate::ui::menu::power_cancel(lang) {
+            rows.insert(0, Say { title, act: Act::PowerCancel, confirm: false });
+        }
+    }
+    rows
+}
+
+fn asks_cancel(q: &str, lang: Lang) -> bool {
+    let first = norm(q).split_whitespace().next().unwrap_or_default().to_string();
+    first.chars().count() >= 3 && [ui(lang, "sysmenu.cancel"), "cancel"].iter().any(|c| norm(c).starts_with(&first))
+}
+
+fn kept_rows(q: &str, lang: Lang) -> Vec<Say> {
     thread_local!(static LAST: RefCell<(String, Lang, Vec<Say>)> = const { RefCell::new((String::new(), Lang::Fr, Vec::new())) });
     LAST.with_borrow_mut(|last| {
         if last.0 != q || last.1 != lang {
-            *last = (q.to_string(), lang, says(q, lang).into_iter().chain(web(q, lang)).collect());
+            let commands = match planned_power(q, lang) {
+                Some((action, minutes)) => vec![Say {
+                    title: crate::ui::menu::power_in(lang, action, i64::from(minutes)),
+                    act: Act::PowerIn(action, minutes),
+                    confirm: false,
+                }],
+                None => says(q, lang),
+            };
+            *last = (q.to_string(), lang, commands.into_iter().chain(web(q, lang)).collect());
         }
         last.2.clone()
     })
@@ -657,6 +744,36 @@ mod tests {
     fn all(want: Act, qs: &[&str]) {
         let wrong: Vec<_> = qs.iter().filter(|q| act(q).as_ref() != Some(&want)).map(|q| (*q, act(q), parse(q).has)).collect();
         assert!(wrong.is_empty(), "{want:?}: {wrong:?}");
+    }
+
+    #[test]
+    fn a_power_order_with_a_delay_is_planned() {
+        let planned = |q: &str| planned_power(q, Lang::En);
+        for (q, action, minutes) in [
+            ("shut down in 30 minutes", PowerAction::Shutdown, 30),
+            ("shutdown 45 min", PowerAction::Shutdown, 45),
+            ("shut down the pc in half an hour", PowerAction::Shutdown, 30),
+            ("restart in 1h30", PowerAction::Restart, 90),
+            ("restart in 1.5 hours", PowerAction::Restart, 90),
+            ("sleep in 1 hour", PowerAction::Sleep, 60),
+            ("apagar en 30 minutos", PowerAction::Shutdown, 30),
+            ("apaga el ordenador dentro de 2 horas", PowerAction::Shutdown, 120),
+            ("apaga el pc en media hora", PowerAction::Shutdown, 30),
+            ("éteins le pc dans 20 minutes", PowerAction::Shutdown, 20),
+            ("redémarrer dans une heure", PowerAction::Restart, 60),
+            ("herunterfahren in 10 Minuten", PowerAction::Shutdown, 10),
+            ("выключи компьютер через 15 минут", PowerAction::Shutdown, 15),
+            ("30分後に再起動", PowerAction::Restart, 30),
+            ("30分钟后关机", PowerAction::Shutdown, 30),
+        ] {
+            assert_eq!(planned(q), Some((action, minutes)), "{q}");
+            assert!(rows(q, Lang::En).iter().any(|s| s.act == Act::PowerIn(action, minutes)), "{q}");
+            assert!(rows(q, Lang::En).iter().all(|s| !matches!(s.act, Act::Power(_))), "{q}");
+        }
+        // Something else goes off, no delay, a time out of range, or an order not to.
+        for q in ["turn off wifi in 30 minutes", "apagar el sonido en 10 minutos", "shut down", "shut down in 0 min", "shut down in 90 hours", "don't shut down in 10 min", "lock in 5 min", "30 minutes", "minecraft 1 hour", "volume 30"] {
+            assert_eq!(planned(q), None, "{q}");
+        }
     }
 
     #[test]

@@ -102,7 +102,7 @@ impl Automations {
         if text(event, "status") != "ok" || settings.simulation { return; }
         let Some((id, provider)) = ai::provider(id) else { return };
         let data = &event["data"];
-        if !matches!(id, "claude" | "chatgpt" | "gemini" | "glm" | "antigravity" | "minimax") { return; }
+        if !matches!(id, "claude" | "chatgpt" | "gemini" | "glm" | "antigravity" | "minimax" | "kimi") { return; }
         let name = if id == "chatgpt" { "Codex" } else { provider };
         for t in list(data, "tiers") {
             let key = text(t, "key");
@@ -483,7 +483,7 @@ mod tests {
         let crit = a.ai("claude", &d(100.0, r1), &s, Lang::En, now);
         assert_eq!(crit.len(), 1);
         assert!(crit[0].title.contains("reached"), "{}", crit[0].title);
-        assert_eq!(a.ai("claude", &d(100.0, "2026-12-15T10:00:00Z"), &s, Lang::En, now).len(), 1, "a new window warns again");
+        assert_eq!(a.ai("claude", &d(100.0, "2026-12-15T10:00:00Z"), &s, Lang::En, now + chrono::Duration::days(3)).len(), 1, "a new window warns again");
         assert!(a.ai("nope", &d(100.0, r1), &s, Lang::En, now).is_empty());
         let saves = a.take_saves();
         assert!(saves.iter().any(|(k, _)| *k == core::KV_FIRED) && saves.iter().any(|(k, _)| *k == core::KV_BURN));
@@ -521,21 +521,23 @@ mod tests {
     }
 
     #[test]
-    fn minimax_warns_once_at_each_used_threshold_and_recovers_once() {
-        let mut a = fresh();
-        let s: Settings = serde_json::from_str("{}").unwrap();
-        let now = Local.with_ymd_and_hms(2026, 12, 6, 10, 0, 0).unwrap();
-        let start = now.timestamp_millis();
-        let end = start + 3_600_000;
-        for (used, count) in [(84.0, 0), (85.0, 1), (85.0, 0), (95.0, 1), (96.0, 0)] {
-            let event = usage("minimax", used, end);
-            assert_eq!(a.ai("minimax", &event["data"], &s, Lang::En, now).len(), count);
-            a.observe_reset("minimax", &event, &s, Lang::En, start);
-        }
-        let renewed = usage("minimax", 5.0, end + 3_600_000);
-        for (time, expected) in [(end, true), (end + 1, false)] {
-            a.observe_reset("minimax", &renewed, &s, Lang::En, time);
-            assert_eq!(a.take_reset(&s, Lang::En).is_some(), expected);
+    fn minimax_and_kimi_warn_once_at_each_used_threshold_and_recover_once() {
+        for id in ["minimax", "kimi"] {
+            let mut a = fresh();
+            let s: Settings = serde_json::from_str("{}").unwrap();
+            let now = Local.with_ymd_and_hms(2026, 12, 6, 10, 0, 0).unwrap();
+            let start = now.timestamp_millis();
+            let end = start + 3_600_000;
+            for (used, count) in [(84.0, 0), (85.0, 1), (85.0, 0), (95.0, 1), (96.0, 0)] {
+                let event = usage(id, used, end);
+                assert_eq!(a.ai(id, &event["data"], &s, Lang::En, now).len(), count);
+                a.observe_reset(id, &event, &s, Lang::En, start);
+            }
+            let renewed = usage(id, 5.0, end + 3_600_000);
+            for (time, expected) in [(end, true), (end + 1, false)] {
+                a.observe_reset(id, &renewed, &s, Lang::En, time);
+                assert_eq!(a.take_reset(&s, Lang::En).is_some(), expected);
+            }
         }
     }
 

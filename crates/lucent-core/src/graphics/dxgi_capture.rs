@@ -53,7 +53,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, DXGI_OUTPUT_DESC,
+    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, DXGI_OUTPUT_DESC,
     IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::Foundation::POINT;
@@ -61,7 +61,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowDisplayAffi
 use windows::core::Interface;
 
 use super::FrameBuffer;
-use crate::win32::{exit_log, from_wide, wide};
+use crate::win32::from_wide;
 
 /// Last logged AcquireNextFrame failure code (0 = none), so a failing loop logs once.
 static LAST_ERROR: AtomicI32 = AtomicI32::new(0);
@@ -133,6 +133,36 @@ const ECO_MAX_FPS: u64 = 15;
 /// Extra desktop captured around the pill (physical px, clamped to the monitor) so the blur can
 /// pull in colour from outside the pill instead of smearing its own edge pixels.
 const BLUR_MARGIN: i32 = 64;
+/// Read around a floating card that is being moved, or whose picture is a still: it stays over what the picture holds.
+const CARD_MARGIN: i32 = 256;
+/// A floating card that has not moved for this long is at rest.
+const CARD_REST: Duration = Duration::from_millis(400);
+/// With Lucent Stage moving behind the icons, a desktop without a change for this long is one Windows does not report.
+const UNTOLD: Duration = Duration::from_millis(500);
+
+/// When Lucent Stage, as the wallpaper, last said that it is seen and moving.
+static BACKDROP_MOVED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Lucent Stage is on the desktop, seen and moving (said again several times a second).
+pub fn backdrop_moves() {
+    *BACKDROP_MOVED.lock() = Some(Instant::now());
+}
+
+/// On some PCs the duplication reports nothing while Stage plays (its picture may go to the screen on an overlay plane of
+/// its own) and the glass kept an old one: a new duplication opens on the picture of now.
+fn untold(stage: Option<Duration>, since_change: Duration) -> bool {
+    since_change >= UNTOLD && stage.is_some_and(|s| s < Duration::from_secs(1))
+}
+
+/// A change that is not only Lucent's own glass (`own`) drawing itself. None = everything changed.
+fn beyond(changes: Option<&[RECT]>, own: &[RECT]) -> bool {
+    let within = |r: &RECT, o: &RECT| r.left >= o.left && r.top >= o.top && r.right <= o.right && r.bottom <= o.bottom;
+    changes.is_none_or(|c| c.iter().any(|r| !own.iter().any(|o| within(r, o))))
+}
+
+fn frame_budget(eco: bool, still: Duration) -> Duration {
+    Duration::from_millis(1000 / if eco || still >= Duration::from_secs(1) { ECO_MAX_FPS } else { MAX_FPS })
+}
 /// Safety net for the parked thread; every state change also notifies it explicitly.
 const PARK_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long AcquireNextFrame blocks (in the kernel) waiting for the desktop to change.
@@ -152,6 +182,15 @@ pub fn with_panel<T>(f: impl FnOnce(&FrameBuffer) -> T) -> Option<T> {
 
 pub fn status() -> String {
     STATUS.lock().clone()
+}
+
+/// The screen refuses to be read: the bar stays plain. Not while the capture is only lost and tried again.
+pub fn failed() -> bool {
+    refused(&STATUS.lock())
+}
+
+fn refused(status: &str) -> bool {
+    status.starts_with("error")
 }
 
 fn set_status(s: &str) {
@@ -391,8 +430,12 @@ static EXTRAS: Lazy<Mutex<HashMap<String, Arc<ExtraSlot>>>> = Lazy::new(|| Mutex
 struct ExtraSlot {
     hwnd: isize,
     rect: Mutex<RECT>,
+    /// When `rect` last changed (None: not since the slot was made).
+    moved: Mutex<Option<Instant>>,
     frame: Mutex<FrameBuffer>,
     force: AtomicBool,
+    /// Snapshot mode: the still is out of date (`retake_snapshot_soon`).
+    retake: AtomicBool,
 }
 
 pub fn set_extra_enabled(enabled: bool) {
@@ -426,12 +469,13 @@ pub fn set_overlay_rect(label: &str, hwnd: isize, rect: RECT) {
         let mut current = slot.rect.lock();
         if *current != rect {
             *current = rect;
+            *slot.moved.lock() = Some(Instant::now());
             slot.force.store(true, Ordering::SeqCst);
         }
         return;
     }
     // New dock, or its window was rebuilt (monitor change): a fresh slot; the old thread sees it replaced.
-    let slot = Arc::new(ExtraSlot { hwnd, rect: Mutex::new(rect), frame: Mutex::new(FrameBuffer::empty()), force: AtomicBool::new(true) });
+    let slot = Arc::new(ExtraSlot { hwnd, rect: Mutex::new(rect), moved: Mutex::new(None), frame: Mutex::new(FrameBuffer::empty()), force: AtomicBool::new(true), retake: AtomicBool::new(false) });
     map.insert(label.to_string(), slot.clone());
     drop(map);
     let label = label.to_string();
@@ -461,6 +505,7 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
     let overlay = !label.starts_with("dock");
     let mut snapped: Option<RECT> = None;
     let mut was_snap = false;
+    let mut was_moving = false;
     loop {
         let current = EXTRAS.lock().get(&label).is_some_and(|s| Arc::ptr_eq(s, &slot));
         if !current || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
@@ -476,6 +521,15 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
         let active = glass.load(Ordering::SeqCst) && unsafe { IsWindowVisible(hwnd) }.as_bool();
         let snap = SNAPSHOT.load(Ordering::SeqCst);
         if std::mem::replace(&mut was_snap, snap) != snap || !active {
+            snapped = None;
+            capture = None;
+            slot.force.store(true, Ordering::SeqCst);
+        }
+        // A card being moved is read live in snapshot mode too, and its still is taken once it rests: a still per step put
+        // the exclusion on and off all along the way, and the card blinked and trailed an old picture.
+        let moving = overlay && slot.moved.lock().is_some_and(|at| at.elapsed() < CARD_REST);
+        let rested = std::mem::replace(&mut was_moving, moving) && !moving;
+        if snap && (slot.retake.swap(false, Ordering::SeqCst) || rested) {
             snapped = None;
             capture = None;
             slot.force.store(true, Ordering::SeqCst);
@@ -535,7 +589,11 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
             }
         }
         let Some(cap) = capture.as_mut() else { continue };
-        let region = if snap && !overlay { still_band(&rect, &cap.desktop) } else { inflate(&rect, BLUR_MARGIN) };
+        let region = match (snap, overlay) {
+            (true, false) => still_band(&rect, &cap.desktop),
+            (_, true) if snap || moving => inflate(&rect, CARD_MARGIN),
+            _ => inflate(&rect, BLUR_MARGIN),
+        };
         let Some((local, pill)) = cap.local_rect(&region).zip(cap.local_rect(&rect)) else {
             std::thread::sleep(Duration::from_millis(200));
             continue;
@@ -584,7 +642,7 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
                         slot.force.store(*placed != rect, Ordering::SeqCst);
                         drop(placed);
                         let d = cap.desktop;
-                        snapped = snap.then(|| RECT { left: local.left + d.left, top: local.top + d.top, right: local.right + d.left, bottom: local.bottom + d.top });
+                        snapped = (snap && !moving).then(|| RECT { left: local.left + d.left, top: local.top + d.top, right: local.right + d.left, bottom: local.bottom + d.top });
                     }
                     if let Some(seq) = seq {
                         notify(&label, "glass:frame", seq);
@@ -596,7 +654,7 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
         // Extra docks follow the desktop at 30 fps like the main one (frames identical to the last are still dropped,
         // so a still wallpaper costs nothing); eco mode keeps them at 15 (an animated wallpaper re-reads, sends and
         // re-blurs a frame every tick: ~40 % of one core at 30 fps in a debug build).
-        let budget = Duration::from_millis(1000 / if crate::win32::os::eco() { ECO_MAX_FPS } else { MAX_FPS });
+        let budget = if moving { Duration::from_millis(16) } else { frame_budget(crate::win32::os::eco(), cap.moved_at.elapsed()) };
         if let Some(rest) = budget.checked_sub(started.elapsed()) {
             std::thread::sleep(rest);
         }
@@ -611,7 +669,8 @@ fn rearm_snapshot() {
     }
 }
 
-/// Snapshot mode: the Windows taskbar was just hidden, the still may have it behind the bar. Taken again once it is gone.
+/// Snapshot mode: what the stills show just changed (the Windows taskbar was hidden, Lucent Stage turned to another
+/// picture). Taken again, bar and cards, once that has settled.
 pub fn retake_snapshot_soon() {
     static PENDING: AtomicBool = AtomicBool::new(false);
     if !SNAPSHOT.load(Ordering::SeqCst) || PENDING.swap(true, Ordering::SeqCst) {
@@ -620,6 +679,9 @@ pub fn retake_snapshot_soon() {
     let spawned = std::thread::Builder::new().name("lucent-resnap".into()).spawn(|| {
         std::thread::sleep(Duration::from_millis(700));
         PENDING.store(false, Ordering::SeqCst);
+        for slot in EXTRAS.lock().values() {
+            slot.retake.store(true, Ordering::SeqCst);
+        }
         rearm_snapshot();
         wake();
     });
@@ -756,6 +818,8 @@ struct ScreenState {
     /// None: made again by the next `next`, whose first frame is the whole current image.
     duplication: Option<IDXGIOutputDuplication>,
     fresh: bool,
+    /// When something other than Lucent's own glass last changed (`untold`).
+    changed_at: Instant,
     /// Lost (mode change, secure desktop): every capture drops it and finds its output again.
     dead: bool,
     /// Frames acquired so far, what each of the last ones changed (None = everything), and the last whole image. The last
@@ -821,6 +885,10 @@ impl Screen {
         if st.dead {
             return Err(DXGI_ERROR_ACCESS_LOST.into());
         }
+        // Stage plays on the main screen, the one that holds (0, 0).
+        if !st.fresh && contains_point(&self.desktop, 0, 0) && untold(BACKDROP_MOVED.lock().map(|at| at.elapsed()), st.changed_at.elapsed()) {
+            (st.duplication, st.latest, st.changed_at) = (None, None, Instant::now());
+        }
         if st.seq > *seen {
             if let Some(texture) = st.latest.clone() {
                 let changes = changes_since(&st.log, *seen);
@@ -865,6 +933,9 @@ impl Screen {
         } else {
             Some(Vec::new())
         };
+        if beyond(changes.as_deref(), &self.own_glass()) {
+            st.changed_at = Instant::now();
+        }
         st.seq += 1;
         *seen = st.seq;
         if self.users.load(Ordering::SeqCst) > 1 {
@@ -882,6 +953,14 @@ impl Screen {
             st.log.clear();
         }
         Ok(Frame { state: st, texture, held: true, changes })
+    }
+
+    /// Where Lucent's own glass is on this monitor, its edge and shadow included, output-local px.
+    fn own_glass(&self) -> Vec<RECT> {
+        let (x, y) = (self.desktop.left, self.desktop.top);
+        let bar = *CAPTURE_RECT.lock();
+        let cards = EXTRAS.lock().values().map(|s| *s.rect.lock()).collect::<Vec<_>>();
+        bar.into_iter().chain(cards).map(|r| inflate(&RECT { left: r.left - x, top: r.top - y, right: r.right - x, bottom: r.bottom - y }, BLUR_MARGIN)).collect()
     }
 
     /// The whole image, kept in `into` (reused) for the other captures of this monitor.
@@ -945,6 +1024,7 @@ struct Capture {
     /// When the dock region was last read: `STALE_READ` later a presented frame re-reads it whatever its dirty rects
     /// say (Wallpaper Engine's transitions left the glass on the previous wallpaper).
     read_at: Instant,
+    moved_at: Instant,
 }
 
 /// See `Capture::read_at`. Frames identical to the published one are still dropped, so a still desktop costs nothing.
@@ -1031,25 +1111,7 @@ impl Capture {
         screen.users.fetch_add(1, Ordering::SeqCst);
         screen.refresh();
         let seen = screen.state.lock().seq;
-        Ok(Capture { screen, seen, desktop, staging: [None, None], scratch: Vec::new(), dock_read: None, read_at: Instant::now() })
-    }
-}
-
-/// A PC with two graphics cards only lets the one that drives the screen capture it, and Windows picks the card per
-/// program: ask for that one (« power saving », as in Windows' own graphics settings), from the next start on. A choice
-/// the user already made stays.
-fn prefer_the_screens_gpu() {
-    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegGetValueW, RegSetKeyValueW};
-    use windows::core::{PCWSTR, w};
-    let Ok(exe) = std::env::current_exe() else { return };
-    let key = w!(r"Software\Microsoft\DirectX\UserGpuPreferences");
-    let (exe, value) = (wide(&exe.to_string_lossy()), wide("GpuPreference=1;"));
-    let asked = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, key, PCWSTR(exe.as_ptr()), RRF_RT_REG_SZ, None, None, None).is_err()
-            && RegSetKeyValueW(HKEY_CURRENT_USER, key, PCWSTR(exe.as_ptr()), REG_SZ.0, Some(value.as_ptr() as *const _), (value.len() * 2) as u32).is_ok()
-    };
-    if asked {
-        exit_log("live glass: this graphics card cannot capture the screen, Lucent uses the screen's own card from the next start");
+        Ok(Capture { screen, seen, desktop, staging: [None, None], scratch: Vec::new(), dock_read: None, read_at: Instant::now(), moved_at: Instant::now() })
     }
 }
 
@@ -1076,12 +1138,9 @@ impl Screen {
             let device = device.ok_or("no D3D11 device")?;
             let context = context.ok_or("no D3D11 context")?;
             let duplication = output.DuplicateOutput(&device).map_err(|e| {
-                if e.code() == DXGI_ERROR_UNSUPPORTED {
-                    prefer_the_screens_gpu();
-                }
                 format!("DuplicateOutput: {e} ({})", adapter.GetDesc1().map(|d| from_wide(&d.Description)).unwrap_or_default())
             })?;
-            let state = ScreenState { duplication: Some(duplication), fresh: true, dead: false, seq: 0, log: VecDeque::new(), latest: None, metadata: Vec::new() };
+            let state = ScreenState { duplication: Some(duplication), fresh: true, changed_at: Instant::now(), dead: false, seq: 0, log: VecDeque::new(), latest: None, metadata: Vec::new() };
             Ok(Screen { device, context, output, desktop: desc.DesktopCoordinates, users: AtomicUsize::new(0), state: Mutex::new(state) })
         }
     }
@@ -1171,6 +1230,7 @@ impl Capture {
             frame.width = w;
             frame.height = h;
             frame.inner = inner;
+            self.moved_at = Instant::now();
             frame.origin = [self.desktop.left + local.left, self.desktop.top + local.top];
             frame.seq = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
             Ok(Some(frame.seq))
@@ -1475,7 +1535,7 @@ pub fn start(sink: Sink) {
                 // Cap the loop at MAX_FPS whether or not a region changed: changes elsewhere on screen
                 // (video, scrolling) would otherwise wake this thread at the refresh rate. DXGI
                 // accumulates dirty rects across the frames skipped meanwhile.
-                let frame_budget = Duration::from_millis(1000 / if crate::win32::os::eco() { ECO_MAX_FPS } else { MAX_FPS });
+                let frame_budget = frame_budget(crate::win32::os::eco(), cap.moved_at.elapsed());
                 let spent = started.elapsed();
                 if spent < frame_budget {
                     std::thread::sleep(frame_budget - spent);
@@ -1488,6 +1548,33 @@ pub fn start(sink: Sink) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_refused_screen_leaves_the_bar_plain() {
+        assert!(refused("error: DuplicateOutput: not supported (0x887A0004) (NVIDIA GeForce RTX 3060)"));
+        for fine in ["idle", "running", "paused (fullscreen)", "lost (0x887A0026), retry in 250 ms"] {
+            assert!(!refused(fine), "{fine}");
+        }
+    }
+
+    #[test]
+    fn a_silent_duplication_under_a_moving_stage_is_made_again() {
+        let ms = Duration::from_millis;
+        assert!(untold(Some(ms(100)), ms(500)));
+        assert!(!untold(Some(ms(100)), ms(499)), "Windows reports the changes: nothing to do");
+        assert!(!untold(None, ms(9000)) && !untold(Some(ms(1000)), ms(9000)), "no Stage, covered or paused: a still desktop");
+        // The bar's clock ticking is no news of the desktop.
+        let r = |x: i32| RECT { left: x, top: 0, right: x + 10, bottom: 10 };
+        let bar = [RECT { left: 0, top: 0, right: 100, bottom: 50 }];
+        assert!(!beyond(Some(&[r(5), r(80)]), &bar) && !beyond(Some(&[]), &bar));
+        assert!(beyond(Some(&[r(5), r(95)]), &bar) && beyond(None, &bar));
+    }
+
+    #[test]
+    fn still_backdrops_reduce_polling() {
+        assert!(frame_budget(false, Duration::ZERO) < frame_budget(false, Duration::from_secs(1)));
+        assert_eq!(frame_budget(true, Duration::ZERO), frame_budget(false, Duration::from_secs(1)));
+    }
 
     #[test]
     fn the_dock_is_only_excluded_from_capture_while_its_live_glass_shows() {
@@ -1554,6 +1641,52 @@ mod tests {
         drop(a);
         b.screen.refresh();
         assert_eq!(read(&mut b).len(), 200 * 100 * 4);
+    }
+
+    /// Live: a card dragged in snapshot mode is excluded once for the whole way, then shows in captures again on a still
+    /// of where it was let go (`cargo test -p lucent-core live_a_dragged_card -- --ignored`; `LUCENT_LIVE_X` = left edge).
+    #[test]
+    #[ignore]
+    fn live_a_dragged_card_blinks_once() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE, SetWindowPos, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE};
+        let left: i32 = std::env::var("LUCENT_LIVE_X").ok().and_then(|x| x.parse().ok()).unwrap_or(200);
+        let at = |i: i32| RECT { left: left + 8 * i, top: 300, right: left + 8 * i + 200, bottom: 420 };
+        let hwnd = unsafe { CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, windows::core::w!("STATIC"), None, WS_POPUP | WS_VISIBLE, left, 300, 200, 120, None, None, None, None) }.expect("window");
+        let raw = hwnd.0 as isize;
+        let affinity = || {
+            let mut a = 0u32;
+            let _ = unsafe { GetWindowDisplayAffinity(hwnd, &mut a) };
+            a
+        };
+        set_snapshot(true);
+        ENABLED.store(true, Ordering::SeqCst);
+        set_overlay_rect("live-card", raw, at(0));
+        std::thread::sleep(Duration::from_millis(1200));
+        let still = affinity();
+        let (mut flips, mut last, mut frames, mut seq) = (0, still, 0, 0);
+        for i in 0..60 {
+            let r = at(i);
+            let _ = unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE) };
+            set_overlay_rect("live-card", raw, r);
+            std::thread::sleep(Duration::from_millis(16));
+            let now = affinity();
+            flips += i32::from(now != last);
+            last = now;
+            let s = with_extra("live-card", |f| f.seq).unwrap_or(0);
+            frames += i32::from(s != seq);
+            seq = s;
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        let end = affinity();
+        let origin = with_extra("live-card", |f| (f.origin, f.width as i32));
+        clear_overlay("live-card");
+        ENABLED.store(false, Ordering::SeqCst);
+        set_snapshot(false);
+        let _ = unsafe { DestroyWindow(hwnd) };
+        eprintln!("flips {flips}, pictures {frames} in 60 steps, {origin:?}");
+        assert_eq!((still, flips, end), (WDA_NONE.0, 1, WDA_NONE.0));
+        let (origin, w) = origin.expect("a picture");
+        assert!(origin[0] <= at(59).left && origin[0] + w >= at(59).right, "the still is of where the card rests");
     }
 
     #[test]

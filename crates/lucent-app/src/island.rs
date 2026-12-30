@@ -532,7 +532,7 @@ impl Island {
                 ui.label(artist, 11.0, 400, x0, tw, cy + 9.0, Align::Start, with_alpha(muted, a));
             };
             // Clipped short of the controls: the leaving track slides out under them, the new one in.
-            let band = [r[0], r[1], r[2] - CONTROLS - 4.0, H];
+            let band = [ui.at(r, 0.0, r[2] - CONTROLS - 4.0), r[1], r[2] - CONTROLS - 4.0, H];
             let flip = if rtl { -1.0 } else { 1.0 };
             ui.clipped(band, |ui| {
                 if let Some(old) = &leaving {

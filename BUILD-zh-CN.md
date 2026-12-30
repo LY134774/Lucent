@@ -1,6 +1,6 @@
-# 构建 Lucent 3.1.9 定制版
+# 构建 Lucent 3.1.10 定制版
 
-已合入上游至 [Lucent Obsidian 3.0.30](https://github.com/Ayoub-Yone/Lucent-Obsidian/releases/tag/v3.0.30)。请使用发布附件 Lucent-Obsidian_3.1.9-LY.1_Source.zip。
+已合入上游至 [Lucent Obsidian 3.0.36](https://github.com/Ayoub-Yone/Lucent-Obsidian/releases/tag/v3.0.36)。请使用发布附件 Lucent-Obsidian_3.1.10-LY.1_Source.zip。
 
 ## 准备声音
 
@@ -25,4 +25,4 @@ $env:LUCENT_ISOLATED_TEST_BUILD = '1'
 cargo build --locked --release --target x86_64-pc-windows-msvc -p lucent-app --target-dir target
 ```
 
-将 target\x86_64-pc-windows-msvc\release\lucent-obsidian.exe 放在 Start-LUCENT-3.1.9.cmd 同一目录，退出正在运行的 Lucent，再用该脚本启动。公开版配置保存在 %LOCALAPPDATA%\LucentObsidianLYTest。
+将 target\x86_64-pc-windows-msvc\release\lucent-obsidian.exe 放在 Start-LUCENT-3.1.10.cmd 同一目录，退出正在运行的 Lucent，再用该脚本启动。公开版配置保存在 %LOCALAPPDATA%\LucentObsidianLYTest。
